@@ -45,6 +45,7 @@ console.log('✅ Test 1 Passed: Client registration and persistent storage works
 // Backup existing channel videos so test does not wipe or dirty production data
 const channelVideosPath = path.join(__dirname, '../data/channel_videos.json');
 const backupChannelVideosRaw = fs.existsSync(channelVideosPath) ? fs.readFileSync(channelVideosPath, 'utf8') : '[]';
+try {
 clearChannelVideos();
 assert.strictEqual(getChannelVideoCount(), 0, 'Catalog should be empty after clear');
 
@@ -305,22 +306,23 @@ assert.strictEqual(canUserAccessVideo(55443322).allowed, true, 'Unbanned free us
 console.log('✅ Test 15 Passed: User blocklist ban, unban, and access enforcement works');
 
 // Test 16: Content Protection Toggle (VIP can always save videos)
+registerClient({ id: 44332211, first_name: 'LimitUser', username: 'limituser' });
 updateBotSettings({ protectFreeVideos: true });
-assert.strictEqual(shouldProtectContentForUser(55443322), true, 'Free user videos should be protected when enabled');
+assert.strictEqual(shouldProtectContentForUser(44332211), true, 'Free user videos should be protected when enabled');
 assert.strictEqual(shouldProtectContentForUser(99887766), false, 'VIP user videos must NOT be protected (premium can save)');
 updateBotSettings({ protectFreeVideos: false });
-assert.strictEqual(shouldProtectContentForUser(55443322), false, 'Free user videos unlocked when protection toggled off');
+assert.strictEqual(shouldProtectContentForUser(44332211), false, 'Free user videos unlocked when protection toggled off');
 updateBotSettings({ protectFreeVideos: true });
 console.log('✅ Test 16 Passed: Content protection toggle restricts free users while allowing VIP saves');
 
 // Test 17: Per-User Rate Limiting / Anti-Spam
 const { UserRateLimiter } = await import('../src/rateLimiter.js');
 const limiter = new UserRateLimiter();
-assert.strictEqual(limiter.check(55443322, 'video', 3000).allowed, true, 'First request should be allowed');
-const rapid = limiter.check(55443322, 'video', 3000);
+assert.strictEqual(limiter.check(44332211, 'video', 3000).allowed, true, 'First request should be allowed');
+const rapid = limiter.check(44332211, 'video', 3000);
 assert.strictEqual(rapid.allowed, false, 'Immediate repeat request must be rate limited');
 assert.ok(rapid.retryAfterSeconds >= 1, 'Retry-after seconds must be positive');
-assert.strictEqual(limiter.check(55443322, 'other_action', 3000).allowed, true, 'Separate action should have independent cooldown');
+assert.strictEqual(limiter.check(44332211, 'other_action', 3000).allowed, true, 'Separate action should have independent cooldown');
 console.log('✅ Test 17 Passed: Per-user rate limiter blocks rapid spam cleanly');
 
 // Test 18: Revenue & Payment Analytics
@@ -335,8 +337,8 @@ const { filterRecipientsBySegment } = await import('../src/broadcastManager.js')
 const vipSeg = filterRecipientsBySegment('vip');
 const freeSeg = filterRecipientsBySegment('free');
 assert.ok(vipSeg.some(c => String(c.id) === '99887766'), 'VIP segment should include active VIP client');
-assert.ok(!vipSeg.some(c => String(c.id) === '55443322'), 'VIP segment must exclude free client');
-assert.ok(freeSeg.some(c => String(c.id) === '55443322'), 'Free segment should include free client');
+assert.ok(!vipSeg.some(c => String(c.id) === '44332211'), 'VIP segment must exclude free client');
+assert.ok(freeSeg.some(c => String(c.id) === '44332211'), 'Free segment should include free client');
 assert.ok(!freeSeg.some(c => String(c.id) === '99887766'), 'Free segment must exclude VIP client');
 console.log('✅ Test 19 Passed: Segmented announcements accurately split All / Free / VIP audiences');
 
@@ -375,10 +377,37 @@ assert.ok(postExpireCheck.expiredSent >= 1, 'Should send expired notice after pa
 assert.ok(reminderMessages.some(m => m.chatId === '55443322' && m.text.includes('Expired')));
 console.log('✅ Test 20 Passed: Auto expiry reminders notify before & after expiry without duplicates');
 
-// Clean up temporary test artifacts
+// Test 21: 24-hour Free Limit Wait & Automatic Refresh
+const { incrementFreeVideoUsed } = await import('../src/storage.js');
+const { buildVideoCaptionForUser } = await import('../src/channelManager.js');
+const t0 = Date.now();
+incrementFreeVideoUsed(44332211, t0);
+const blockedNow = canUserAccessVideo(44332211, t0 + 10 * 60 * 1000);
+assert.strictEqual(blockedNow.allowed, false, 'Free user should be blocked after hitting daily limit');
+assert.strictEqual(blockedNow.reason, 'subscription_required');
+assert.ok(blockedNow.remainingWaitMs > 23 * 3600 * 1000, 'Should include remaining wait time before 24h reset');
+
+const refreshedAfter24h = canUserAccessVideo(44332211, t0 + 24 * 60 * 60 * 1000 + 1000);
+assert.strictEqual(refreshedAfter24h.allowed, true, 'Free user limit should refresh after 24 hours');
+assert.strictEqual(refreshedAfter24h.reason, 'free_trial');
+console.log('✅ Test 21 Passed: Free user limit enforces 24-hour wait and refreshes automatically after 24h');
+
+// Test 22: Premium Save/Forward Notice Caption on Videos
+const freeCap = buildVideoCaptionForUser(44332211, 'Sample Title');
+assert.ok(freeCap.includes('Sample Title'), 'Original caption must remain');
+assert.ok(freeCap.includes('purchase a Premium Pass'), 'Free user video caption must explain Premium required to save/forward');
+assert.ok(freeCap.length <= 1024, 'Caption must fit within Telegram 1024-char limit');
+
+const vipCap = buildVideoCaptionForUser(99887766, 'Sample Title');
+assert.strictEqual(vipCap, 'Sample Title', 'VIP user video caption should remain clean without save restriction notice');
+console.log('✅ Test 22 Passed: Video caption shows save/forward Premium prompt for free users only');
+
+// Clean up temporary test artifacts (wait for async writes before deleting)
+await new Promise(r => setTimeout(r, 800));
 if (isFirestoreEnabled()) {
   const db = getFirestoreDb();
   await db.collection('clients').doc('55443322').delete().catch(() => {});
+  await db.collection('clients').doc('44332211').delete().catch(() => {});
   await db.collection('payments').doc('test_expiry_soon_charge').delete().catch(() => {});
 }
 fs.writeFileSync(clientsJsonPath, savedClientsRaw, 'utf8');
@@ -386,8 +415,9 @@ fs.writeFileSync(paymentsPath, savedPaymentsRaw, 'utf8');
 if (savedSettingsRaw !== null) fs.writeFileSync(settingsPath, savedSettingsRaw, 'utf8');
 fs.writeFileSync(statsBackupPath, savedStatsForTest14);
 
-// Clean up: Restore exact backup
-fs.writeFileSync(channelVideosPath, backupChannelVideosRaw, 'utf8');
-
 console.log('\n🎉 ALL TESTS PASSED SUCCESSFULLY!\n');
+} finally {
+  // Always restore production channel_videos catalog even if a test fails
+  fs.writeFileSync(channelVideosPath, backupChannelVideosRaw, 'utf8');
+}
 process.exit(0);

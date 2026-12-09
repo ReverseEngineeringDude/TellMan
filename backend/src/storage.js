@@ -172,6 +172,7 @@ export async function loadClientsFromFirestore() {
         },
         firstSeen: pickEarlierDate(remote.firstSeen, local.firstSeen),
         lastSeen: pickLaterDate(remote.lastSeen, local.lastSeen),
+        freeTrialWindowStart: pickEarlierDate(remote.freeTrialWindowStart, local.freeTrialWindowStart),
         subscription: pickBestSubscription(remote.subscription, local.subscription),
         videosReceived: Math.max(remote.videosReceived || 0, local.videosReceived || 0),
         freeVideosUsed: Math.max(remote.freeVideosUsed || 0, local.freeVideosUsed || 0),
@@ -610,6 +611,7 @@ export async function getSubscriptionStatusAsync(chatId) {
           ...local,
           ...data,
           isBanned: data.isBanned !== undefined ? Boolean(data.isBanned) : Boolean(local.isBanned),
+          freeTrialWindowStart: pickEarlierDate(data.freeTrialWindowStart, local.freeTrialWindowStart),
           subscription: pickBestSubscription(data.subscription, local.subscription),
           videosReceived: Math.max(data.videosReceived || 0, local.videosReceived || 0),
           freeVideosUsed: Math.max(data.freeVideosUsed || 0, local.freeVideosUsed || 0),
@@ -641,10 +643,60 @@ export async function getSubscriptionStatusAsync(chatId) {
   return status;
 }
 
+const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Shared 24-hour free trial evaluation with automatic limit refresh after 24h
+ */
+function evaluateFreeTrialAccess(chatId, status, nowMs = Date.now()) {
+  const freeLimit = parseInt(process.env.FREE_VIDEOS_LIMIT ?? '1', 10);
+  if (freeLimit <= 0) {
+    return {
+      allowed: false,
+      reason: 'subscription_required',
+      remainingWaitMs: 0,
+      resetAt: null,
+      status
+    };
+  }
+
+  const clients = readJsonFile(CLIENTS_FILE, {});
+  const idStr = String(chatId);
+  const client = clients[idStr];
+  const used = client?.freeVideosUsed || 0;
+
+  if (used < freeLimit) {
+    return { allowed: true, reason: 'free_trial', remainingFree: freeLimit - used, status };
+  }
+
+  const windowStart = client?.freeTrialWindowStart || client?.lastVideoAt || client?.firstSeen;
+  const startMs = windowStart ? new Date(windowStart).getTime() : nowMs;
+  const resetAtMs = startMs + TWENTY_FOUR_HOURS_MS;
+
+  if (nowMs >= resetAtMs) {
+    // 24 hours elapsed: refresh free limit
+    if (client) {
+      client.freeVideosUsed = 0;
+      client.freeTrialWindowStart = null;
+      writeJsonFile(CLIENTS_FILE, clients);
+      syncClientToFirestore(client);
+    }
+    return { allowed: true, reason: 'free_trial', remainingFree: freeLimit, refreshed: true, status };
+  }
+
+  return {
+    allowed: false,
+    reason: 'subscription_required',
+    remainingWaitMs: Math.max(0, resetAtMs - nowMs),
+    resetAt: new Date(resetAtMs).toISOString(),
+    status
+  };
+}
+
 /**
  * Async version of canUserAccessVideo with live Firestore fallback
  */
-export async function canUserAccessVideoAsync(chatId) {
+export async function canUserAccessVideoAsync(chatId, nowMs = Date.now()) {
   if (isUserBanned(chatId)) {
     return { allowed: false, reason: 'banned', status: { isSubscribed: false } };
   }
@@ -654,21 +706,13 @@ export async function canUserAccessVideoAsync(chatId) {
     return { allowed: true, reason: 'subscribed', status };
   }
 
-  const freeLimit = parseInt(process.env.FREE_VIDEOS_LIMIT ?? '1', 10);
-  const client = getClient(chatId);
-  const used = client?.freeVideosUsed || 0;
-
-  if (used < freeLimit) {
-    return { allowed: true, reason: 'free_trial', remainingFree: freeLimit - used, status };
-  }
-
-  return { allowed: false, reason: 'subscription_required', status };
+  return evaluateFreeTrialAccess(chatId, status, nowMs);
 }
 
 /**
- * Determine if user can watch video (subscription or free trial)
+ * Determine if user can watch video (subscription or free trial with 24h refresh)
  */
-export function canUserAccessVideo(chatId) {
+export function canUserAccessVideo(chatId, nowMs = Date.now()) {
   if (isUserBanned(chatId)) {
     return { allowed: false, reason: 'banned', status: { isSubscribed: false } };
   }
@@ -678,15 +722,7 @@ export function canUserAccessVideo(chatId) {
     return { allowed: true, reason: 'subscribed', status };
   }
 
-  const freeLimit = parseInt(process.env.FREE_VIDEOS_LIMIT ?? '1', 10);
-  const client = getClient(chatId);
-  const used = client?.freeVideosUsed || 0;
-
-  if (used < freeLimit) {
-    return { allowed: true, reason: 'free_trial', remainingFree: freeLimit - used, status };
-  }
-
-  return { allowed: false, reason: 'subscription_required', status };
+  return evaluateFreeTrialAccess(chatId, status, nowMs);
 }
 
 /**
@@ -704,10 +740,14 @@ export function shouldProtectContentForUser(chatId) {
 /**
  * Record usage of free trial video
  */
-export function incrementFreeVideoUsed(chatId) {
+export function incrementFreeVideoUsed(chatId, nowMs = Date.now()) {
   const clients = readJsonFile(CLIENTS_FILE, {});
   const idStr = String(chatId);
   if (clients[idStr]) {
+    const prevStart = clients[idStr].freeTrialWindowStart;
+    if (!prevStart || (nowMs - new Date(prevStart).getTime()) >= TWENTY_FOUR_HOURS_MS) {
+      clients[idStr].freeTrialWindowStart = new Date(nowMs).toISOString();
+    }
     clients[idStr].freeVideosUsed = (clients[idStr].freeVideosUsed || 0) + 1;
     writeJsonFile(CLIENTS_FILE, clients);
     syncClientToFirestore(clients[idStr]);

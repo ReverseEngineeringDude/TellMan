@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { recordVideoSent, recordBroadcast, deactivateClient, shouldProtectContentForUser } from './storage.js';
+import { buildVideoCaptionForUser } from './channelManager.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -78,7 +79,8 @@ export function getTelegrafVideoSource(customSource, customType) {
  * Send a video to a specific chat ID with progress status and error handling
  */
 export async function sendVideoToClient(bot, chatId, options = {}) {
-  const caption = options.caption || activeVideoConfig.caption;
+  const rawCaption = options.caption || activeVideoConfig.caption;
+  const caption = buildVideoCaptionForUser(chatId, rawCaption);
   const videoPayload = getTelegrafVideoSource(options.source, options.type);
 
   try {
@@ -91,8 +93,7 @@ export async function sendVideoToClient(bot, chatId, options = {}) {
 
     // 2. Send the video
     const sentMessage = await bot.telegram.sendVideo(chatId, videoPayload, {
-      caption: caption,
-      parse_mode: 'HTML',
+      ...(caption ? { caption, parse_mode: 'HTML' } : {}),
       supports_streaming: true,
       protect_content: protectContent,
       ...options.extra

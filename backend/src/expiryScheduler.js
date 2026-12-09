@@ -52,13 +52,13 @@ export async function runExpiryReminderCheck(bot, options = {}) {
       try {
         await bot.telegram.sendMessage(
           client.id,
-          `⏳ <b>Your VIP Pass is Expiring Soon!</b>\n\n` +
-          `Your <b>VIP Video Access</b> expires in <b>${timeText}</b>.\n` +
-          `Renew now to keep unlimited video access & saving privileges without interruption!`,
+          `<b>Your Premium Pass is Expiring Soon</b>\n\n` +
+          `Your unlimited Premium access expires in <b>${timeText}</b>.\n` +
+          `Renew now to keep watching without 24-hour limits and retain video saving &amp; forwarding.`,
           {
             parse_mode: 'HTML',
             ...Markup.inlineKeyboard([
-              [Markup.button.callback(`⭐ Extend VIP Pass (${starsPrice} Stars)`, 'action_buy_stars_1day')]
+              [Markup.button.callback(`Extend Premium (${starsPrice} Stars)`, 'action_buy_stars_1day')]
             ])
           }
         );
@@ -78,13 +78,13 @@ export async function runExpiryReminderCheck(bot, options = {}) {
       try {
         await bot.telegram.sendMessage(
           client.id,
-          `⌛ <b>Your VIP Pass Has Expired</b>\n\n` +
-          `Your 24-hour unlimited VIP access has ended.\n` +
-          `Tap below anytime to reactivate unlimited random channel videos & saving:`,
+          `<b>Your Premium Pass Has Expired</b>\n\n` +
+          `Your 24-hour unlimited Premium access has ended.\n` +
+          `Renew anytime to unlock unlimited videos plus saving and forwarding again:`,
           {
             parse_mode: 'HTML',
             ...Markup.inlineKeyboard([
-              [Markup.button.callback(`⭐ Renew 1-Day VIP Pass (${starsPrice} Stars)`, 'action_buy_stars_1day')]
+              [Markup.button.callback(`Renew Premium (${starsPrice} Stars)`, 'action_buy_stars_1day')]
             ])
           }
         );

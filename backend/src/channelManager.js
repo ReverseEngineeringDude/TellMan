@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { recordVideoSent, recordBroadcast, deactivateClient, getClientSeenVideos, shouldProtectContentForUser } from './storage.js';
+import { recordVideoSent, recordBroadcast, deactivateClient, getClientSeenVideos, shouldProtectContentForUser, getSubscriptionStatus } from './storage.js';
 import { getTelegrafVideoSource } from './videoManager.js';
 import { Markup } from 'telegraf';
 
@@ -135,23 +135,55 @@ export function pickRandomVideo(seenIds = []) {
 }
 
 /**
+ * Build a Telegram-safe video caption (<= 1024 chars), appending a small Premium save/forward notice for non-VIP users.
+ */
+export function buildVideoCaptionForUser(chatId, baseCaption = '') {
+  const sub = getSubscriptionStatus(chatId);
+  const rawClean = (baseCaption || '')
+    .trim()
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+
+  if (sub.isSubscribed || sub.isAdmin) {
+    return rawClean.slice(0, 1024) || undefined;
+  }
+
+  const notice = 'To save or forward this video, please purchase a Premium Pass for unlimited access and downloads.';
+  if (!rawClean) {
+    return `<i>${notice}</i>`;
+  }
+
+  const maxBaseLen = 1024 - notice.length - 12;
+  const clipped = rawClean.length > maxBaseLen ? `${rawClean.slice(0, maxBaseLen - 3)}...` : rawClean;
+  return `${clipped}\n\n<i>${notice}</i>`;
+}
+
+/**
  * Send a random channel video to a client
  */
 export async function sendRandomVideoToClient(bot, chatId, options = {}) {
   const videos = getChannelVideos();
-  const configuredChannel = process.env.CHANNEL_ID || process.env.TELEGRAM_CHANNEL;
 
   try {
     // Show typing / uploading indicator
     await bot.telegram.sendChatAction(chatId, 'upload_video').catch(() => {});
 
     const seenIds = options.seenIds || getClientSeenVideos(chatId);
+    const sub = getSubscriptionStatus(chatId);
+    const isPremium = Boolean(sub.isSubscribed || sub.isAdmin);
+    const starsPrice = parseInt(process.env.STARS_1DAY_PRICE || '50', 10);
     const protectContent = options.protectContent !== undefined
       ? Boolean(options.protectContent)
       : shouldProtectContentForUser(chatId);
-    const nextButton = Markup.inlineKeyboard([
-      [Markup.button.callback('🎲 Next Random Video', 'action_random_video')]
-    ]);
+
+    const inlineRows = [
+      [Markup.button.callback('Next Video', 'action_random_video')]
+    ];
+    if (!isPremium) {
+      inlineRows.push([Markup.button.callback(`Get Premium (${starsPrice} Stars)`, 'action_buy_stars_1day')]);
+    }
+    const videoMarkup = Markup.inlineKeyboard(inlineRows);
 
     // Case 1: Catalog has indexed channel videos
     if (videos.length > 0) {
@@ -160,12 +192,12 @@ export async function sendRandomVideoToClient(bot, chatId, options = {}) {
       // ONLY send if we have a real video fileId (guarantees in-app video player, NOT a channel link)
       if (selectedVideo && selectedVideo.fileId) {
         try {
+          const finalCaption = buildVideoCaptionForUser(chatId, options.customCaption || selectedVideo.caption || '');
           const sentMessage = await bot.telegram.sendVideo(chatId, selectedVideo.fileId, {
-            caption: options.customCaption || selectedVideo.caption || '🎬 <b>Random Video</b>',
-            parse_mode: 'HTML',
+            ...(finalCaption ? { caption: finalCaption, parse_mode: 'HTML' } : {}),
             supports_streaming: true,
             protect_content: protectContent,
-            reply_markup: nextButton.reply_markup,
+            reply_markup: videoMarkup.reply_markup,
             ...options.extra
           });
 
@@ -184,14 +216,16 @@ export async function sendRandomVideoToClient(bot, chatId, options = {}) {
     }
 
     // Case 2: Fallback if no channel videos are indexed yet
-    // Send local sample video and notify user
     const fallbackSource = getTelegrafVideoSource();
+    const fallbackCaption = buildVideoCaptionForUser(
+      chatId,
+      'Sample video player. Upload or forward channel videos to populate the catalog.'
+    );
     const fallbackMsg = await bot.telegram.sendVideo(chatId, fallbackSource, {
-      caption: '🎬 <b>TellMan Video Player</b>\n<i>(To add videos from your channel, upload or forward video files directly to this chat!)</i>',
-      parse_mode: 'HTML',
+      ...(fallbackCaption ? { caption: fallbackCaption, parse_mode: 'HTML' } : {}),
       supports_streaming: true,
       protect_content: protectContent,
-      reply_markup: nextButton.reply_markup
+      reply_markup: videoMarkup.reply_markup
     });
 
     recordVideoSent(chatId, 'sample_fallback');

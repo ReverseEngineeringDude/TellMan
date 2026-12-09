@@ -69,12 +69,28 @@ export function createBot(token) {
     return String(ctx.from?.id) === adminChatId;
   };
 
-  // Main Persistent Keyboard Menu
+  // Main Persistent Keyboard Menu (clean, non-emojified UI)
   const mainKeyboard = Markup.keyboard([
-    ['🎲 Random Video', '⭐ 1-Day Pass'],
-    ['📊 My Stats', '📩 Request'],
-    ['❓ Help']
+    ['Next Video', 'Get Premium'],
+    ['My Account', 'Request'],
+    ['Help']
   ]).resize();
+
+  const MAIN_MENU_BUTTON_LABELS = new Set([
+    'Next Video', 'Get Premium', 'My Account', 'Request', 'Help',
+    '🎲 Random Video', '⭐ 1-Day Pass', '📊 My Stats', '📩 Request', '❓ Help'
+  ]);
+
+  // Format remaining cooldown/reset milliseconds as "Xh Ym"
+  const formatWaitTime = (ms) => {
+    if (!ms || ms <= 0) return 'a moment';
+    const totalMinutes = Math.max(1, Math.ceil(ms / 60000));
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+    if (hours > 0 && minutes > 0) return `${hours}h ${minutes}m`;
+    if (hours > 0) return `${hours}h`;
+    return `${minutes}m`;
+  };
 
   // Helper to escape HTML characters
   const escapeHtml = (str) => {
@@ -279,11 +295,11 @@ export function createBot(token) {
   const sendStarsInvoice = async (chatId) => {
     const starsPrice = parseInt(process.env.STARS_1DAY_PRICE || '50', 10);
     return await bot.telegram.sendInvoice(chatId, {
-      title: '⭐ 1-Day VIP Video Pass',
-      description: 'Unlock 24 hours of unlimited random channel videos with high definition streaming!',
+      title: '1-Day Premium Video Pass',
+      description: '24 hours of unlimited videos, plus permission to save and forward any video without waiting.',
       payload: `sub_1day_${chatId}_${Date.now()}`,
       currency: 'XTR',
-      prices: [{ label: '1-Day VIP Pass (24 Hours)', amount: starsPrice }],
+      prices: [{ label: '1-Day Premium Pass (24 Hours)', amount: starsPrice }],
       provider_token: '' // Telegram Stars requires an empty provider_token
     });
   };
@@ -294,10 +310,10 @@ export function createBot(token) {
     if (ctx.chat.type === 'group' || ctx.chat.type === 'supergroup') {
       if (!isChannelApproved(ctx.chat.id)) {
         return ctx.reply(
-          `⛔ <b>Group Not Authorized</b>\n\n` +
+          `<b>Group Not Authorized</b>\n\n` +
           `This group is not approved by the administrator.\n` +
           `Group ID: <code>${ctx.chat.id}</code>\n\n` +
-          `<i>Only the administrator can manually connect this group using /connect_channel.</i>`,
+          `<i>Only the administrator can connect this group using /connect_channel.</i>`,
           { parse_mode: 'HTML' }
         );
       }
@@ -310,37 +326,49 @@ export function createBot(token) {
     const videoCount = getChannelVideoCount();
     const subStatus = await getSubscriptionStatusAsync(ctx.chat.id);
     const starsPrice = parseInt(process.env.STARS_1DAY_PRICE || '50', 10);
+    const freeLimit = parseInt(process.env.FREE_VIDEOS_LIMIT ?? '1', 10);
+    const safeName = escapeHtml(user.first_name || 'there');
 
-    const subBadge = subStatus.isSubscribed
-      ? `🟢 <b>VIP Active</b> (${subStatus.isAdmin ? 'Lifetime Admin' : `${subStatus.remainingHours}h remaining`})`
-      : `⚪ <b>Free Tier</b>`;
+    const accountStatus = subStatus.isSubscribed
+      ? `<b>Premium Active</b> (${subStatus.isAdmin ? 'Admin Access' : `${subStatus.remainingHours}h remaining`})`
+      : `<b>Free Plan</b> (${freeLimit} free preview per 24 hours)`;
 
-    const welcomeMsg = `
-👋 <b>Hello, ${user.first_name || 'Friend'}!</b>
+    const welcomeMsg = subStatus.isSubscribed
+      ? `
+<b>Welcome back, ${safeName}.</b>
 
-Welcome to the <b>TellMan Channel Video Bot</b>!
-I deliver high-definition random videos directly from our Telegram channel.
+Your <b>Premium Pass</b> is active. You have full, unrestricted access to our library of <b>${videoCount.toLocaleString()}</b> videos.
 
-📼 <b>Available Videos:</b> <code>${videoCount}</code> in catalog
-⭐ <b>Status:</b> ${subBadge}
+<b>Account Status:</b> ${accountStatus}
 
-💡 <b>Choose an option below:</b>
-• Tap <b>🎲 Random Video</b> to watch a clip.
-• Tap <b>⭐ 1-Day Pass</b> for 24h unlimited access (${starsPrice} Stars).
-• Tap <b>📊 My Stats</b> to view your profile and watch history.
+Use the menu below or tap <b>Next Video</b> to start watching right away.
+`.trim()
+      : `
+<b>Welcome, ${safeName}.</b>
+
+Access our curated collection of <b>${videoCount.toLocaleString()}</b> videos directly inside Telegram with fast streaming.
+
+<b>Your Account:</b> ${accountStatus}
+
+<b>Why Upgrade to Premium (${starsPrice} Telegram Stars / 24h):</b>
+• Unlimited videos with no 24-hour waiting limit
+• Save and forward any video directly to your chats
+• Instant activation with zero interruptions
+
+Tap <b>Watch Video</b> below to claim your free preview, or unlock <b>Premium</b> now for full access.
 `.trim();
 
     const inlineButtons = [
-      [Markup.button.callback('🎲 Watch Random Video', 'action_random_video')]
+      [Markup.button.callback('Watch Video', 'action_random_video')]
     ];
 
     if (!subStatus.isSubscribed) {
-      inlineButtons.push([Markup.button.callback(`⭐ Buy 1-Day VIP Pass (${starsPrice} Stars)`, 'action_buy_stars_1day')]);
+      inlineButtons.push([Markup.button.callback(`Upgrade to Premium (${starsPrice} Stars)`, 'action_buy_stars_1day')]);
     }
 
     inlineButtons.push([
-      Markup.button.callback('📩 Request Admin', 'action_request'),
-      Markup.button.callback('📊 My Stats', 'action_stats')
+      Markup.button.callback('My Account', 'action_stats'),
+      Markup.button.callback('Request / Support', 'action_request')
     ]);
 
     await ctx.reply(welcomeMsg, {
@@ -348,7 +376,10 @@ I deliver high-definition random videos directly from our Telegram channel.
       ...mainKeyboard
     });
 
-    await ctx.reply('Quick actions:', Markup.inlineKeyboard(inlineButtons));
+    await ctx.reply('<b>Quick Actions</b>', {
+      parse_mode: 'HTML',
+      ...Markup.inlineKeyboard(inlineButtons)
+    });
 
     // If auto-send on start is configured
     if (autoSendOnStart) {
@@ -363,7 +394,7 @@ I deliver high-definition random videos directly from our Telegram channel.
       const cooldownSec = getBotSettings().rateLimitSeconds ?? 3;
       const rl = rateLimiter.check(ctx.from?.id || ctx.chat?.id, 'video', cooldownSec * 1000);
       if (!rl.allowed) {
-        return ctx.reply(`⏱️ Please wait <b>${rl.retryAfterSeconds}s</b> before requesting another video.`, { parse_mode: 'HTML' });
+        return ctx.reply(`Please wait <b>${rl.retryAfterSeconds}s</b> before requesting another video.`, { parse_mode: 'HTML' });
       }
     }
 
@@ -371,10 +402,10 @@ I deliver high-definition random videos directly from our Telegram channel.
     if (ctx.chat.type === 'group' || ctx.chat.type === 'supergroup') {
       if (!isChannelApproved(ctx.chat.id)) {
         return ctx.reply(
-          `⛔ <b>Group Not Authorized</b>\n\n` +
+          `<b>Group Not Authorized</b>\n\n` +
           `This group is not authorized to receive videos.\n` +
           `Group ID: <code>${ctx.chat.id}</code>\n\n` +
-          `<i>Only the administrator can manually connect this group using /connect_channel.</i>`,
+          `<i>Only the administrator can connect this group using /connect_channel.</i>`,
           { parse_mode: 'HTML' }
         );
       }
@@ -385,24 +416,33 @@ I deliver high-definition random videos directly from our Telegram channel.
 
     if (!access.allowed) {
       if (access.reason === 'banned') {
-        return ctx.reply('⛔ Your account has been blocked by the administrator.');
+        return ctx.reply('Your account has been restricted by the administrator.');
       }
+
+      const waitText = access.remainingWaitMs > 0
+        ? formatWaitTime(access.remainingWaitMs)
+        : '24h';
+
       const paywallMsg = `
-⭐ <b>VIP Subscription Required</b>
+<b>Daily Free Limit Reached</b>
 
-You have used your free preview.
-Unlock <b>24 hours of unlimited random channel videos</b> with our 1-Day VIP Pass!
+You have used your free video preview for this 24-hour window.
 
-💰 <b>Price:</b> <code>${starsPrice} Telegram Stars (XTR)</code>
-⏱️ <b>Duration:</b> 24 Hours
-✨ <b>Includes:</b> Unlimited random videos, HD streaming & zero ads
+<b>How to continue:</b>
+• <b>Option 1 — Buy Premium (${starsPrice} Telegram Stars):</b> Get instant unlimited videos for 24 hours, plus permission to save and forward any video.
+• <b>Option 2 — Wait 24 Hours:</b> Your free preview limit refreshes automatically in <b>${waitText}</b>.
+
+Upgrade now to keep watching immediately without waiting.
 `.trim();
 
       return ctx.reply(paywallMsg, {
         parse_mode: 'HTML',
         ...Markup.inlineKeyboard([
-          [Markup.button.callback(`⭐ Unlock 1-Day Pass (${starsPrice} Stars)`, 'action_buy_stars_1day')],
-          [Markup.button.callback('📩 Request Admin', 'action_request')]
+          [Markup.button.callback(`Buy Premium Now (${starsPrice} Stars)`, 'action_buy_stars_1day')],
+          [
+            Markup.button.callback('Premium Benefits', 'action_sub_info'),
+            Markup.button.callback('Contact Admin', 'action_request')
+          ]
         ])
       });
     }
@@ -413,71 +453,70 @@ Unlock <b>24 hours of unlimited random channel videos</b> with our 1-Day VIP Pas
 
     const res = await sendRandomVideoToClient(bot, ctx.chat.id);
     if (!res.success) {
-      await ctx.reply(`⚠️ Could not retrieve video: ${res.error}`);
+      await ctx.reply(`Could not retrieve video: ${res.error}`);
     }
   };
 
   bot.command(['random', 'video'], handleRandomVideo);
-  bot.hears('🎲 Random Video', handleRandomVideo);
+  bot.hears(['Next Video', '🎲 Random Video'], handleRandomVideo);
 
   // Callback query: action_random_video (triggered from inline button)
   bot.action('action_random_video', async (ctx) => {
-    await ctx.answerCbQuery('🎲 Checking access...');
+    await ctx.answerCbQuery('Fetching video...');
     await handleRandomVideo(ctx);
   });
 
   // Plan / Subscribe Commands
   const showSubscriptionPlan = async (ctx) => {
-    const subStatus = getSubscriptionStatus(ctx.chat.id);
+    const subStatus = await getSubscriptionStatusAsync(ctx.chat.id);
     const starsPrice = parseInt(process.env.STARS_1DAY_PRICE || '50', 10);
 
     if (subStatus.isSubscribed) {
       const expText = subStatus.isAdmin
-        ? 'Lifetime Admin Access'
-        : `Active (Expires in ~${subStatus.remainingHours} hours: ${new Date(subStatus.expiresAt).toLocaleString()})`;
+        ? 'Admin Access'
+        : `Active (${subStatus.remainingHours}h remaining — expires ${new Date(subStatus.expiresAt).toLocaleString()})`;
 
       return ctx.reply(
-        `⭐ <b>Your VIP Subscription</b>\n\n` +
-        `• <b>Status:</b> 🟢 Active\n` +
-        `• <b>Expiration:</b> ${expText}\n` +
-        `• <b>Perks:</b> Unlimited random channel videos\n\n` +
-        `Want to extend your pass by another 24 hours?`,
+        `<b>Your Premium Pass</b>\n\n` +
+        `• <b>Status:</b> ${expText}\n` +
+        `• <b>Benefits:</b> Unlimited videos, saving &amp; forwarding unlocked\n\n` +
+        `Need more time? Extend your pass by another 24 hours anytime:`,
         {
           parse_mode: 'HTML',
           ...Markup.inlineKeyboard([
-            [Markup.button.callback(`⭐ Extend by 1 Day (+${starsPrice} Stars)`, 'action_buy_stars_1day')],
-            [Markup.button.callback('🎲 Watch Random Video', 'action_random_video')]
+            [Markup.button.callback(`Extend Premium (+24h for ${starsPrice} Stars)`, 'action_buy_stars_1day')],
+            [Markup.button.callback('Watch Video', 'action_random_video')]
           ])
         }
       );
     }
 
     const planMsg = `
-⭐ <b>TellMan VIP Subscription Plan</b>
+<b>TellMan Premium Pass (24 Hours)</b>
 
-Get full, unlimited access to our entire catalog of channel videos!
+Upgrade for full, unrestricted access to the entire video catalog.
 
-📋 <b>Plan Details:</b>
-• <b>Duration:</b> 1 Day (24 Hours)
-• <b>Price:</b> <code>${starsPrice} Telegram Stars (XTR)</code>
-• <b>Features:</b>
-  ✅ Unlimited random video delivery
-  ✅ Instant playback without wait times
-  ✅ Access to all current & future channel clips
+<b>Free vs. Premium:</b>
+• <b>Daily Videos:</b> Free (1 per 24h) | <b>Premium: Unlimited</b>
+• <b>Save &amp; Forward:</b> Free (Locked) | <b>Premium: Unlocked</b>
+• <b>Wait Time:</b> Free (24h reset) | <b>Premium: Instant Access</b>
 
-Click below to purchase using your Telegram Stars balance:
+<b>Price:</b> <code>${starsPrice} Telegram Stars (XTR)</code>
+<b>Duration:</b> 24 Hours from activation
+
+Tap below to pay securely using your Telegram Stars balance:
 `.trim();
 
     await ctx.reply(planMsg, {
       parse_mode: 'HTML',
       ...Markup.inlineKeyboard([
-        [Markup.button.callback(`⭐ Pay ${starsPrice} Stars (1-Day Pass)`, 'action_buy_stars_1day')]
+        [Markup.button.callback(`Purchase Premium (${starsPrice} Stars)`, 'action_buy_stars_1day')]
       ])
     });
   };
 
-  bot.command(['plan', 'subscribe', 'sub', 'vip'], showSubscriptionPlan);
-  bot.hears('⭐ 1-Day Pass', showSubscriptionPlan);
+  bot.command(['plan', 'subscribe', 'sub', 'vip', 'premium'], showSubscriptionPlan);
+  bot.hears(['Get Premium', '⭐ 1-Day Pass'], showSubscriptionPlan);
   bot.action('action_sub_info', async (ctx) => {
     await ctx.answerCbQuery();
     await showSubscriptionPlan(ctx);
@@ -485,12 +524,12 @@ Click below to purchase using your Telegram Stars balance:
 
   // Trigger invoice creation
   bot.action('action_buy_stars_1day', async (ctx) => {
-    await ctx.answerCbQuery('Generating Telegram Stars invoice...');
+    await ctx.answerCbQuery('Preparing Telegram Stars checkout...');
     try {
       await sendStarsInvoice(ctx.chat.id);
     } catch (err) {
       console.error('[StarsInvoiceError]', err.message);
-      await ctx.reply(`⚠️ Could not create Stars invoice: ${err.message}`);
+      await ctx.reply(`Could not create Stars invoice: ${err.message}`);
     }
   });
 
@@ -528,16 +567,16 @@ Click below to purchase using your Telegram Stars balance:
     const expiresDateStr = new Date(sub.expiresAt).toLocaleString();
 
     await ctx.reply(
-      `🎉 <b>Payment Successful!</b>\n\n` +
-      `⭐ <b>1-Day VIP Video Pass Activated!</b>\n` +
-      `• <b>Amount Paid:</b> ${starsAmount} Telegram Stars (XTR)\n` +
+      `<b>Payment Confirmed</b>\n\n` +
+      `Your <b>1-Day Premium Pass</b> is now active.\n` +
+      `• <b>Amount Paid:</b> ${starsAmount} Telegram Stars\n` +
       `• <b>Valid Until:</b> ${expiresDateStr}\n` +
-      `• <b>Status:</b> 24 Hours Unlimited Access\n\n` +
-      `Enjoy watching! Tap below to start receiving random videos:`,
+      `• <b>Perks Unlocked:</b> Unlimited videos + saving &amp; forwarding\n\n` +
+      `Tap below to start watching:`,
       {
         parse_mode: 'HTML',
         ...Markup.inlineKeyboard([
-          [Markup.button.callback('🎲 Watch Random Video Now', 'action_random_video')]
+          [Markup.button.callback('Watch Video Now', 'action_random_video')]
         ])
       }
     );
@@ -564,20 +603,19 @@ Click below to purchase using your Telegram Stars balance:
     userSessions.set(ctx.from.id, { state: 'WAITING_REQUEST' });
 
     const msg = `
-📩 <b>Request a Video or Ask Any Doubt</b>
+<b>Request a Video or Contact Support</b>
 
-Looking for a specific video, having payment issues, or have any question?
+Looking for a specific video, need help with Premium payment, or have a question?
 
-✍️ <b>Type and send your message below!</b>
-<i>You can send text, or attach a photo / video clip. Your message will be sent directly to the admin.</i>
+Send your message below (text, photo, or video). Your request will be forwarded directly to the administrator.
 
-<i>Tap /cancel anytime to return to the main menu.</i>
+<i>Tap /cancel anytime to return to the menu.</i>
 `.trim();
 
     await ctx.reply(msg, {
       parse_mode: 'HTML',
       ...Markup.inlineKeyboard([
-        [Markup.button.callback('❌ Cancel Request', 'action_cancel_request')]
+        [Markup.button.callback('Cancel Request', 'action_cancel_request')]
       ])
     });
   };
@@ -588,15 +626,15 @@ Looking for a specific video, having payment issues, or have any question?
       const rl = rateLimiter.check(ctx.from?.id, 'request', 20 * 1000);
       if (!rl.allowed) {
         userSessions.delete(ctx.from.id);
-        return ctx.reply(`⏱️ Please wait <b>${rl.retryAfterSeconds}s</b> before sending another request.`, { parse_mode: 'HTML', ...mainKeyboard });
+        return ctx.reply(`Please wait <b>${rl.retryAfterSeconds}s</b> before sending another request.`, { parse_mode: 'HTML', ...mainKeyboard });
       }
     }
     userSessions.delete(ctx.from.id);
 
     // Confirm to the user
     await ctx.reply(
-      `✅ <b>Request Submitted to Admin!</b>\n\n` +
-      `Your message has been delivered to our admin. We will review it and reply back to you here shortly! 🙏`,
+      `<b>Request Submitted</b>\n\n` +
+      `Your message has been delivered to the administrator. We will reply to you here shortly.`,
       {
         parse_mode: 'HTML',
         ...mainKeyboard
@@ -642,7 +680,7 @@ ${escapeHtml(userMessageText || '(Media attached)')}
   };
 
   // User triggers for Request
-  bot.hears(['📩 Request', 'Request', 'request'], handleRequestPrompt);
+  bot.hears(['Request', '📩 Request', 'request'], handleRequestPrompt);
   bot.command(['request', 'ask'], async (ctx) => {
     const text = ctx.message.text.replace(/^\/(request|ask)(@\w+)?\s*/i, '').trim();
     if (!text) {
@@ -793,26 +831,36 @@ ${escapeHtml(userMessageText || '(Media attached)')}
 
     const client = getClient(ctx.chat.id);
     const subStatus = await getSubscriptionStatusAsync(ctx.chat.id);
-    const subText = subStatus.isSubscribed
-      ? `🟢 Active (${subStatus.isAdmin ? 'Admin' : `Expires in ${subStatus.remainingHours}h`})`
-      : `⚪ Free User (Free Videos Used: ${client?.freeVideosUsed || 0})`;
+    const access = await canUserAccessVideoAsync(ctx.chat.id);
+    const starsPrice = parseInt(process.env.STARS_1DAY_PRICE || '50', 10);
+
+    let subText;
+    if (subStatus.isSubscribed) {
+      subText = subStatus.isAdmin
+        ? 'Active (Admin)'
+        : `Premium Active (Expires in ${subStatus.remainingHours}h — saving unlocked)`;
+    } else if (access.allowed && access.reason === 'free_trial') {
+      subText = `Free Plan (${access.remainingFree} free preview available)`;
+    } else {
+      const waitText = access.remainingWaitMs > 0 ? formatWaitTime(access.remainingWaitMs) : '24h';
+      subText = `Free Limit Reached (Refreshes in ${waitText})`;
+    }
 
     const userStatsMsg = `
-📊 <b>Your Profile & Watch Stats</b>
+<b>My Account &amp; Watch Summary</b>
 
-👤 <b>Client:</b> ${client?.firstName || ctx.from.first_name || 'Client'}
-🆔 <b>Chat ID:</b> <code>${ctx.chat.id}</code>
-⭐ <b>Subscription:</b> ${subText}
-🎬 <b>Videos Watched:</b> ${client?.videosReceived || 0}
-📅 <b>Member Since:</b> ${client?.firstSeen ? new Date(client.firstSeen).toLocaleDateString() : 'Today'}
+• <b>Name:</b> ${escapeHtml(client?.firstName || ctx.from.first_name || 'User')}
+• <b>User ID:</b> <code>${ctx.chat.id}</code>
+• <b>Plan Status:</b> ${subText}
+• <b>Videos Watched:</b> ${client?.videosReceived || 0}
+• <b>Member Since:</b> ${client?.firstSeen ? new Date(client.firstSeen).toLocaleDateString() : 'Today'}
 `.trim();
 
     const buttons = [];
     if (!subStatus.isSubscribed) {
-      const starsPrice = parseInt(process.env.STARS_1DAY_PRICE || '50', 10);
-      buttons.push([Markup.button.callback(`⭐ Get 1-Day Pass (${starsPrice} Stars)`, 'action_buy_stars_1day')]);
+      buttons.push([Markup.button.callback(`Upgrade to Premium (${starsPrice} Stars)`, 'action_buy_stars_1day')]);
     }
-    buttons.push([Markup.button.callback('🎲 Watch Random Video', 'action_random_video')]);
+    buttons.push([Markup.button.callback('Watch Video', 'action_random_video')]);
 
     await ctx.reply(userStatsMsg, {
       parse_mode: 'HTML',
@@ -821,7 +869,7 @@ ${escapeHtml(userMessageText || '(Media attached)')}
   };
 
   bot.command('stats', showUserStats);
-  bot.hears('📊 My Stats', showUserStats);
+  bot.hears(['My Account', '📊 My Stats'], showUserStats);
   bot.action('action_stats', async (ctx) => {
     await ctx.answerCbQuery();
     await showUserStats(ctx);
@@ -870,14 +918,15 @@ ${escapeHtml(userMessageText || '(Media attached)')}
   // /help command
   const showHelp = async (ctx) => {
     let helpMsg = `
-📖 <b>How to use:</b>
+<b>How to Use TellMan</b>
 
-/random - Get a random video from our channel
-/start - Restart bot and open main menu
-/stats - View your watch statistics
-/request - Request a specific video or ask any doubt to admin
-/cancel - Cancel any current request or operation
-/help - Show this message
+/start - Open main menu
+/random - Watch a video
+/plan - View Premium Pass benefits &amp; pricing
+/stats - View your account and subscription status
+/request - Request a video or contact support
+/cancel - Cancel current action
+/help - Show this help guide
 `.trim();
 
     if (isAdmin(ctx)) {
@@ -905,7 +954,7 @@ ${escapeHtml(userMessageText || '(Media attached)')}
   };
 
   bot.command('help', showHelp);
-  bot.hears('❓ Help', showHelp);
+  bot.hears(['Help', '❓ Help'], showHelp);
 
   // ==========================================
   // INCOMING MESSAGE LISTENER
@@ -977,7 +1026,7 @@ ${escapeHtml(userMessageText || '(Media attached)')}
         return ctx.reply('❌ Broadcast cancelled.', mainKeyboard);
       }
 
-      if (msg.text && (msg.text.startsWith('/') || ['🎲 Random Video', '⭐ 1-Day Pass', '📊 My Stats', '📩 Request', '❓ Help'].includes(msg.text))) {
+      if (msg.text && (msg.text.startsWith('/') || MAIN_MENU_BUTTON_LABELS.has(msg.text))) {
         userSessions.delete(ctx.from.id);
         return next();
       }
@@ -998,7 +1047,7 @@ ${escapeHtml(userMessageText || '(Media attached)')}
     if (userSession?.state === 'WAITING_REQUEST') {
       const text = msg.text || msg.caption || '';
       // If user typed a command or tapped a main menu button, exit request mode and let next() handle it
-      if (text.startsWith('/') || ['🎲 Random Video', '⭐ 1-Day Pass', '📊 My Stats', '📩 Request', '❓ Help'].includes(text)) {
+      if (text.startsWith('/') || MAIN_MENU_BUTTON_LABELS.has(text)) {
         userSessions.delete(ctx.from.id);
         return next();
       }
