@@ -343,16 +343,16 @@ export function renderHealthPage(data) {
       <div class="card">
         <div class="card-header">
           <span class="card-title">🔥 Cloud Database</span>
-          <span class="card-tag ${database.enabled ? 'tag-green' : 'tag-blue'}">
+          <span class="card-tag ${database.enabled ? 'tag-green' : 'tag-blue'}" style="${database.enabled ? '' : 'background: rgba(239, 68, 68, 0.15); color: #f87171; border-color: rgba(239, 68, 68, 0.3);'}">
             ${database.enabled ? 'FIRESTORE ACTIVE' : 'LOCAL JSON'}
           </span>
         </div>
         <div class="metric-value">${database.enabled ? 'Google Cloud' : 'Local Storage'}</div>
-        <div class="metric-label">Project: ${database.projectId || 'tellman-1a7ea'}</div>
+        <div class="metric-label">Project: ${database.projectId || 'Not configured'}</div>
         <div class="info-list">
           <div class="info-item">
             <span class="info-key">Cloud Sync</span>
-            <span class="info-val">${database.enabled ? '🟢 Real-time' : '⚪ Standalone'}</span>
+            <span class="info-val">${database.enabled ? '🟢 Real-time' : '🔴 Disconnected'}</span>
           </div>
           <div class="info-item">
             <span class="info-key">Collections</span>
@@ -360,8 +360,15 @@ export function renderHealthPage(data) {
           </div>
           <div class="info-item">
             <span class="info-key">Persistence</span>
-            <span class="info-val">Survives Render Restarts</span>
+            <span class="info-val" style="color: ${database.enabled ? '#34d399' : '#f87171'};">
+              ${database.enabled ? 'Survives Render Restarts' : '⚠️ Resets on Restart'}
+            </span>
           </div>
+          ${database.error ? `
+          <div class="info-item">
+            <span class="info-key">Issue</span>
+            <span class="info-val" style="color: #fbbf24; font-size: 0.72rem; text-align: right; max-width: 65%; word-break: break-word;">${database.error}</span>
+          </div>` : ''}
         </div>
       </div>
 

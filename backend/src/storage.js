@@ -44,30 +44,82 @@ function writeJsonFile(filePath, data) {
 }
 
 /**
- * Async sync helper to Firestore (fire-and-forget so Telegraf never blocks)
+ * Pick the better subscription record (prefer active & later expiration)
  */
-function syncClientToFirestore(clientData) {
-  if (!isFirestoreEnabled() || !clientData?.id) return;
+function pickBestSubscription(subA, subB) {
+  if (!subA && !subB) return null;
+  if (!subA) return subB;
+  if (!subB) return subA;
+
+  const expA = subA.expiresAt ? new Date(subA.expiresAt).getTime() : 0;
+  const expB = subB.expiresAt ? new Date(subB.expiresAt).getTime() : 0;
+  return expA >= expB ? subA : subB;
+}
+
+/**
+ * Pick earlier/later ISO date strings safely
+ */
+function pickEarlierDate(a, b) {
+  if (!a) return b || null;
+  if (!b) return a;
+  return new Date(a).getTime() <= new Date(b).getTime() ? a : b;
+}
+
+function pickLaterDate(a, b) {
+  if (!a) return b || null;
+  if (!b) return a;
+  return new Date(a).getTime() >= new Date(b).getTime() ? a : b;
+}
+
+/**
+ * Sync stats/global document to Firestore
+ */
+function syncStatsToFirestore(stats) {
+  if (!isFirestoreEnabled()) return;
   const db = getFirestoreDb();
   if (!db) return;
 
-  const payload = { ...clientData };
-  // CRITICAL PROTECTION: Never send `subscription: null` to Firestore if local cache is fresh or uninitialized,
-  // so an active VIP pass in Cloud Firestore is NEVER wiped out!
-  if (!payload.subscription || !payload.subscription.isActive) {
-    delete payload.subscription;
-  }
-
-  db.collection('clients')
-    .doc(String(clientData.id))
-    .set(payload, { merge: true })
+  db.collection('stats')
+    .doc('global')
+    .set(stats, { merge: true })
     .catch(err => {
-      console.error(`[FirestoreSyncError] Failed to sync client ${clientData.id}:`, err.message);
+      console.error('[FirestoreSyncError] Failed to sync global stats:', err.message);
     });
 }
 
 /**
- * Initial load of clients from Firestore into cache on startup
+ * Async sync helper to Firestore with single retry (fire-and-forget so Telegraf never blocks)
+ */
+function syncClientToFirestore(clientData) {
+  if (!isFirestoreEnabled() || !clientData?.id) return Promise.resolve(false);
+  const db = getFirestoreDb();
+  if (!db) return Promise.resolve(false);
+
+  const payload = { ...clientData };
+  // CRITICAL PROTECTION: Never overwrite an active VIP subscription in Cloud Firestore with null/inactive
+  // when a fresh server only has partial local cache.
+  if (!payload.subscription || !payload.subscription.isActive) {
+    delete payload.subscription;
+  }
+
+  const docRef = db.collection('clients').doc(String(clientData.id));
+  return docRef
+    .set(payload, { merge: true })
+    .then(() => true)
+    .catch(async (err) => {
+      console.error(`[FirestoreSyncError] Failed to sync client ${clientData.id}, retrying once:`, err.message);
+      await new Promise(r => setTimeout(r, 800));
+      return docRef.set(payload, { merge: true })
+        .then(() => true)
+        .catch(retryErr => {
+          console.error(`[FirestoreSyncError] Retry failed for client ${clientData.id}:`, retryErr.message);
+          return false;
+        });
+    });
+}
+
+/**
+ * Initial load (and bidirectional sync) of ALL clients (free & paid) from Firestore on startup
  */
 export async function loadClientsFromFirestore() {
   if (!isFirestoreEnabled()) return;
@@ -76,31 +128,39 @@ export async function loadClientsFromFirestore() {
 
   try {
     const snapshot = await db.collection('clients').get();
-    if (!snapshot.empty) {
-      const localClients = readJsonFile(CLIENTS_FILE, {});
-      snapshot.forEach(doc => {
-        const remote = doc.data();
-        const local = localClients[doc.id] || {};
+    const localClients = readJsonFile(CLIENTS_FILE, {});
+    const remoteIds = new Set();
 
-        // Merge intelligently: preserve active subscriptions from either side
-        let bestSubscription = remote.subscription || local.subscription || null;
-        if (remote.subscription?.expiresAt && local.subscription?.expiresAt) {
-          const remoteExp = new Date(remote.subscription.expiresAt).getTime();
-          const localExp = new Date(local.subscription.expiresAt).getTime();
-          bestSubscription = remoteExp >= localExp ? remote.subscription : local.subscription;
-        }
+    snapshot.forEach(doc => {
+      remoteIds.add(doc.id);
+      const remote = doc.data();
+      const local = localClients[doc.id] || {};
 
-        localClients[doc.id] = {
-          ...local,
-          ...remote,
-          subscription: bestSubscription,
-          videosReceived: Math.max(remote.videosReceived || 0, local.videosReceived || 0),
-          freeVideosUsed: Math.max(remote.freeVideosUsed || 0, local.freeVideosUsed || 0),
-          seenVideos: Array.from(new Set([...(remote.seenVideos || []), ...(local.seenVideos || [])]))
-        };
-      });
-      writeJsonFile(CLIENTS_FILE, localClients);
-      console.log(`✅ [Firestore] Synced ${snapshot.size} client(s) from Cloud Firestore.`);
+      localClients[doc.id] = {
+        ...local,
+        ...remote,
+        id: remote.id ?? local.id ?? doc.id,
+        firstName: remote.firstName || local.firstName || '',
+        lastName: remote.lastName || local.lastName || '',
+        username: remote.username || local.username || '',
+        isActive: remote.isActive !== undefined ? remote.isActive : (local.isActive !== false),
+        firstSeen: pickEarlierDate(remote.firstSeen, local.firstSeen),
+        lastSeen: pickLaterDate(remote.lastSeen, local.lastSeen),
+        subscription: pickBestSubscription(remote.subscription, local.subscription),
+        videosReceived: Math.max(remote.videosReceived || 0, local.videosReceived || 0),
+        freeVideosUsed: Math.max(remote.freeVideosUsed || 0, local.freeVideosUsed || 0),
+        seenVideos: Array.from(new Set([...(remote.seenVideos || []), ...(local.seenVideos || [])]))
+      };
+    });
+
+    writeJsonFile(CLIENTS_FILE, localClients);
+    console.log(`✅ [Firestore] Synced ${snapshot.size} client(s) from Cloud Firestore (Total local+cloud: ${Object.keys(localClients).length}).`);
+
+    // Push any local-only clients back up to Firestore so no user is left unsaved
+    const missingRemote = Object.entries(localClients).filter(([id]) => !remoteIds.has(id));
+    if (missingRemote.length > 0) {
+      await Promise.all(missingRemote.map(([, client]) => syncClientToFirestore(client)));
+      console.log(`✅ [Firestore] Backfilled ${missingRemote.length} local client(s) to Cloud Firestore.`);
     }
   } catch (err) {
     console.error('⚠️ [Firestore] Error syncing clients on boot:', err.message);
@@ -117,48 +177,63 @@ export async function loadStatsFromFirestore() {
 
   try {
     const doc = await db.collection('stats').doc('global').get();
-    if (doc.exists) {
-      const remote = doc.data();
-      const local = readJsonFile(STATS_FILE, { videosSent: 0, broadcastsSent: 0 });
-      const merged = {
-        videosSent: Math.max(remote.videosSent || 0, local.videosSent || 0),
-        broadcastsSent: Math.max(remote.broadcastsSent || 0, local.broadcastsSent || 0),
-        lastSentAt: remote.lastSentAt || local.lastSentAt || null
-      };
-      writeJsonFile(STATS_FILE, merged);
-      console.log(`✅ [Firestore] Synced global stats from Cloud Firestore (${merged.videosSent} videos sent).`);
-    }
+    const remote = doc.exists ? doc.data() : {};
+    const local = readJsonFile(STATS_FILE, { videosSent: 0, broadcastsSent: 0 });
+    const clients = Object.values(readJsonFile(CLIENTS_FILE, {}));
+    const clientVideosSum = clients.reduce((sum, c) => sum + (c.videosReceived || 0), 0);
+
+    const merged = {
+      videosSent: Math.max(remote.videosSent || 0, local.videosSent || 0, clientVideosSum),
+      broadcastsSent: Math.max(remote.broadcastsSent || 0, local.broadcastsSent || 0),
+      totalClients: clients.length,
+      lastSentAt: pickLaterDate(remote.lastSentAt, local.lastSentAt)
+    };
+    writeJsonFile(STATS_FILE, merged);
+    syncStatsToFirestore(merged);
+    console.log(`✅ [Firestore] Synced global stats from Cloud Firestore (${merged.videosSent} videos sent, ${clients.length} total clients).`);
   } catch (err) {
     console.error('⚠️ [Firestore] Error syncing stats on boot:', err.message);
   }
 }
 
 /**
- * Register or update a client (chat)
+ * Register or update ANY client (free or paid) and persist to Cloud Firestore
  */
 export function registerClient(user) {
+  if (!user || !user.id || user.is_bot) return null;
+
   const clients = readJsonFile(CLIENTS_FILE, {});
   const idStr = String(user.id);
-  const existing = clients[idStr] || {};
+  const existing = clients[idStr];
+  const isNewClient = !existing;
 
   const now = new Date().toISOString();
   clients[idStr] = {
-    ...existing,
+    ...(existing || {}),
     id: user.id,
-    firstName: user.first_name || existing.firstName || '',
-    lastName: user.last_name || existing.lastName || '',
-    username: user.username ? `@${user.username.replace(/^@/, '')}` : (existing.username || ''),
+    firstName: user.first_name || existing?.firstName || '',
+    lastName: user.last_name || existing?.lastName || '',
+    username: user.username ? `@${user.username.replace(/^@/, '')}` : (existing?.username || ''),
     isActive: true,
-    firstSeen: existing.firstSeen || now,
+    firstSeen: existing?.firstSeen || now,
     lastSeen: now,
-    videosReceived: existing.videosReceived || 0,
-    seenVideos: existing.seenVideos || [],
-    subscription: existing.subscription || null,
-    freeVideosUsed: existing.freeVideosUsed || 0
+    videosReceived: existing?.videosReceived || 0,
+    seenVideos: existing?.seenVideos || [],
+    subscription: existing?.subscription || null,
+    freeVideosUsed: existing?.freeVideosUsed || 0
   };
 
   writeJsonFile(CLIENTS_FILE, clients);
   syncClientToFirestore(clients[idStr]);
+
+  if (isNewClient) {
+    const stats = readJsonFile(STATS_FILE, { videosSent: 0, broadcastsSent: 0 });
+    stats.totalClients = Object.keys(clients).length;
+    stats.lastClientAt = now;
+    writeJsonFile(STATS_FILE, stats);
+    syncStatsToFirestore(stats);
+  }
+
   return clients[idStr];
 }
 
@@ -221,14 +296,12 @@ export function recordVideoSent(chatId, videoId = null) {
   // Update global stats
   const stats = readJsonFile(STATS_FILE, { videosSent: 0, broadcastsSent: 0 });
   stats.videosSent = (stats.videosSent || 0) + 1;
+  stats.totalClients = Object.keys(clients).length;
   stats.lastSentAt = new Date().toISOString();
   writeJsonFile(STATS_FILE, stats);
 
   // Sync stats to Firestore
-  if (isFirestoreEnabled()) {
-    const db = getFirestoreDb();
-    db?.collection('stats').doc('global').set(stats, { merge: true }).catch(() => {});
-  }
+  syncStatsToFirestore(stats);
 }
 
 /**
@@ -327,35 +400,44 @@ export function getSubscriptionStatus(chatId) {
 }
 
 /**
- * Async version of getSubscriptionStatus with live Firestore fallback
+ * Async version of getSubscriptionStatus with live Firestore fallback for BOTH free & paid users
  */
 export async function getSubscriptionStatusAsync(chatId) {
   const status = getSubscriptionStatus(chatId);
   if (status.isSubscribed) return status;
 
-  // Fallback: If not found in local memory, check Firestore directly!
+  // Fallback: Check Firestore directly to restore any client (free or paid) if missing or stale locally
   if (isFirestoreEnabled()) {
     try {
       const db = getFirestoreDb();
       const doc = await db?.collection('clients').doc(String(chatId)).get();
       if (doc && doc.exists) {
         const data = doc.data();
-        if (data.subscription?.expiresAt) {
-          const now = Date.now();
-          const expires = new Date(data.subscription.expiresAt).getTime();
-          if (expires > now) {
-            // Restore client into local cache immediately!
-            const clients = readJsonFile(CLIENTS_FILE, {});
-            clients[String(chatId)] = { ...(clients[String(chatId)] || {}), ...data };
-            writeJsonFile(CLIENTS_FILE, clients);
+        const clients = readJsonFile(CLIENTS_FILE, {});
+        const local = clients[String(chatId)] || {};
 
+        clients[String(chatId)] = {
+          ...local,
+          ...data,
+          subscription: pickBestSubscription(data.subscription, local.subscription),
+          videosReceived: Math.max(data.videosReceived || 0, local.videosReceived || 0),
+          freeVideosUsed: Math.max(data.freeVideosUsed || 0, local.freeVideosUsed || 0),
+          seenVideos: Array.from(new Set([...(data.seenVideos || []), ...(local.seenVideos || [])]))
+        };
+        writeJsonFile(CLIENTS_FILE, clients);
+
+        const sub = clients[String(chatId)].subscription;
+        if (sub?.expiresAt) {
+          const now = Date.now();
+          const expires = new Date(sub.expiresAt).getTime();
+          if (expires > now) {
             const diffMs = expires - now;
             const remainingHours = Math.ceil(diffMs / (1000 * 60 * 60));
             return {
               isSubscribed: true,
               remainingHours,
-              expiresAt: data.subscription.expiresAt,
-              plan: data.subscription.plan
+              expiresAt: sub.expiresAt,
+              plan: sub.plan
             };
           }
         }
@@ -438,6 +520,7 @@ export function recordBroadcast(recipientCount) {
   stats.lastBroadcastAt = new Date().toISOString();
   stats.lastBroadcastRecipients = recipientCount;
   writeJsonFile(STATS_FILE, stats);
+  syncStatsToFirestore(stats);
 }
 
 /**

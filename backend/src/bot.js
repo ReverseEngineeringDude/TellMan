@@ -9,8 +9,11 @@ import {
   getSubscriptionStatusAsync,
   canUserAccessVideo,
   canUserAccessVideoAsync,
-  incrementFreeVideoUsed
+  incrementFreeVideoUsed,
+  loadClientsFromFirestore,
+  loadStatsFromFirestore
 } from './storage.js';
+import { getFirestoreStatus } from './firebase.js';
 import { sendVideoToClient, broadcastVideo, getVideoConfig, setVideoConfig } from './videoManager.js';
 import {
   addChannelVideo,
@@ -76,10 +79,11 @@ export function createBot(token) {
   // In-memory conversation state for requests and admin replies
   const userSessions = new Map();
 
-  // Middleware: Automatically register any user who messages the bot
+  // Middleware: Automatically register any non-bot user who interacts with the bot
   bot.use(async (ctx, next) => {
-    if (ctx.from) {
+    if (ctx.from && !ctx.from.is_bot) {
       registerClient(ctx.from);
+      ctx.state.clientRegistered = true;
     }
     return next();
   });
@@ -275,7 +279,9 @@ export function createBot(token) {
     }
 
     const user = ctx.from;
-    registerClient(user);
+    if (user && !user.is_bot && !ctx.state.clientRegistered) {
+      registerClient(user);
+    }
     const videoCount = getChannelVideoCount();
     const subStatus = await getSubscriptionStatusAsync(ctx.chat.id);
     const starsPrice = parseInt(process.env.STARS_1DAY_PRICE || '50', 10);
@@ -677,20 +683,30 @@ ${escapeHtml(userMessageText || '(Media attached)')}
   // /stats command & button
   const showUserStats = async (ctx) => {
     if (isAdmin(ctx)) {
+      if (global.isSyncingStats !== true) {
+        await loadClientsFromFirestore();
+      }
       const globalStats = getStats();
+      const dbStatus = getFirestoreStatus();
       const videoCount = getChannelVideoCount();
       const allChannels = getChannels();
       const activeChannels = getChannels('active');
+      const freeClientsCount = Math.max(0, globalStats.totalClients - globalStats.subscribedClients);
+
+      const dbStatusLine = dbStatus.enabled
+        ? `🟢 Cloud Firestore (${escapeHtml(dbStatus.projectId || 'Active')})`
+        : `🔴 Local Only (${escapeHtml(dbStatus.error || 'No Firestore credentials')})`;
 
       const adminStatsMsg = `
 👑 <b>Admin Control & Channel Stats</b>
 
-👥 <b>Total Clients:</b> ${globalStats.totalClients}
+👥 <b>Total Clients:</b> ${globalStats.totalClients} (${freeClientsCount} Free / ${globalStats.subscribedClients} VIP)
 🟢 <b>Active VIP Subscribers:</b> ${globalStats.subscribedClients}
 📡 <b>Connected Channels:</b> ${activeChannels.length} active / ${allChannels.length} total
 📼 <b>Channel Videos in Catalog:</b> ${videoCount}
 🎥 <b>Total Videos Delivered:</b> ${globalStats.totalVideosSent}
 📢 <b>Broadcasts Completed:</b> ${globalStats.broadcastsCount}
+🔥 <b>Database:</b> ${dbStatusLine}
 `.trim();
 
       const adminKeyboard = Markup.inlineKeyboard([
@@ -698,7 +714,8 @@ ${escapeHtml(userMessageText || '(Media attached)')}
         [
           Markup.button.callback('📋 View Clients', 'admin_list_clients'),
           Markup.button.callback('📡 Joined Channels', 'admin_list_channels')
-        ]
+        ],
+        [Markup.button.callback('🔄 Sync Firebase DB', 'admin_sync_db')]
       ]);
 
       return ctx.reply(adminStatsMsg, { parse_mode: 'HTML', ...adminKeyboard });
@@ -1097,19 +1114,50 @@ ${escapeHtml(userMessageText || '(Media attached)')}
     return ctx.reply('🗑️ Channel video catalog has been cleared.');
   });
 
-  // Admin list clients
+  // Admin list clients (sorted by most recently seen, showing Free vs VIP status)
   bot.action('admin_list_clients', async (ctx) => {
     if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
     await ctx.answerCbQuery();
+    await loadClientsFromFirestore();
 
-    const clients = getClients(false);
+    const clients = getClients(false).sort((a, b) => {
+      const tA = a.lastSeen ? new Date(a.lastSeen).getTime() : 0;
+      const tB = b.lastSeen ? new Date(b.lastSeen).getTime() : 0;
+      return tB - tA;
+    });
     if (clients.length === 0) return ctx.reply('No registered clients yet.');
 
+    const now = Date.now();
     let text = `📋 <b>Clients (${clients.length}):</b>\n\n`;
-    clients.slice(0, 25).forEach((c, i) => {
-      text += `${i + 1}. <b>${c.firstName}</b> ${c.username ? `(${c.username})` : ''} - ID: <code>${c.id}</code> (Videos: ${c.videosReceived || 0})\n`;
+    clients.slice(0, 30).forEach((c, i) => {
+      const isVip = c.subscription?.expiresAt && new Date(c.subscription.expiresAt).getTime() > now;
+      const badge = isVip ? '⭐ VIP' : '🆓 Free';
+      const safeName = escapeHtml(c.firstName || 'User');
+      const safeUser = c.username ? ` (${escapeHtml(c.username)})` : '';
+      text += `${i + 1}. ${badge} <b>${safeName}</b>${safeUser} - ID: <code>${c.id}</code> (Videos: ${c.videosReceived || 0})\n`;
     });
+    if (clients.length > 30) {
+      text += `\n<i>...and ${clients.length - 30} more clients.</i>`;
+    }
     await ctx.reply(text, { parse_mode: 'HTML' });
+  });
+
+  bot.action('admin_sync_db', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    await ctx.answerCbQuery('Syncing with Cloud Firestore...');
+    await loadClientsFromFirestore();
+    await loadStatsFromFirestore();
+    const stats = getStats();
+    const dbStatus = getFirestoreStatus();
+    await ctx.reply(
+      `🔄 <b>Database Sync Complete</b>\n\n` +
+      `• <b>Provider:</b> ${escapeHtml(dbStatus.provider)}\n` +
+      `• <b>Total Clients:</b> ${stats.totalClients}\n` +
+      `• <b>Active VIP Subscribers:</b> ${stats.subscribedClients}\n` +
+      `• <b>Total Videos Sent:</b> ${stats.totalVideosSent}` +
+      (dbStatus.error ? `\n⚠️ <b>Warning:</b> <code>${escapeHtml(dbStatus.error)}</code>` : ''),
+      { parse_mode: 'HTML' }
+    );
   });
 
   bot.action('admin_cancel', async (ctx) => {

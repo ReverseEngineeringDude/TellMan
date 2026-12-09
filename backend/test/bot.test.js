@@ -42,8 +42,9 @@ assert.strictEqual(registered.firstName, 'Test', 'First name should match');
 assert.strictEqual(registered.isActive, true, 'Client should be active');
 console.log('✅ Test 1 Passed: Client registration and persistent storage works');
 
-// Backup existing channel videos so test does not wipe production data
-const backupVideos = getChannelVideos();
+// Backup existing channel videos so test does not wipe or dirty production data
+const channelVideosPath = path.join(__dirname, '../data/channel_videos.json');
+const backupChannelVideosRaw = fs.existsSync(channelVideosPath) ? fs.readFileSync(channelVideosPath, 'utf8') : '[]';
 clearChannelVideos();
 assert.strictEqual(getChannelVideoCount(), 0, 'Catalog should be empty after clear');
 
@@ -200,9 +201,53 @@ const restoredStatus = await getSubscriptionStatusAsync(99887766);
 assert.strictEqual(restoredStatus.isSubscribed, true, 'Client subscription must be restored after boot sync');
 console.log('✅ Test 12 Passed: Restart simulation verified — client subscription fully preserved and restored');
 
-// Clean up: Restore backup
-clearChannelVideos();
-backupVideos.forEach(v => addChannelVideo(v));
+// Test 13: Free (non-paid) user persistence in Firestore + full stats/count recovery on restart
+const { loadStatsFromFirestore, getClient } = await import('../src/storage.js');
+const { getFirestoreDb, isFirestoreEnabled } = await import('../src/firebase.js');
+
+const freeMockUser = {
+  id: 77665544,
+  first_name: 'FreeTest',
+  last_name: 'Client',
+  username: 'freetestclient'
+};
+registerClient(freeMockUser);
+await new Promise(r => setTimeout(r, 800));
+
+if (isFirestoreEnabled()) {
+  const db = getFirestoreDb();
+  const freeDoc = await db.collection('clients').doc('77665544').get();
+  assert.strictEqual(freeDoc.exists, true, 'Free (unpaid) user MUST be saved to Firestore');
+  assert.strictEqual(freeDoc.data().firstName, 'FreeTest', 'Free user data must match');
+
+  // Wipe BOTH local clients.json and stats.json to simulate full Render server restart
+  const statsPath = path.join(__dirname, '../data/stats.json');
+  const savedStats = fs.readFileSync(statsPath, 'utf8');
+  fs.writeFileSync(clientsPath, JSON.stringify({}, null, 2));
+  fs.writeFileSync(statsPath, JSON.stringify({ videosSent: 0, broadcastsSent: 0 }, null, 2));
+  assert.strictEqual(getStats().totalClients, 0, 'Local client count should be 0 immediately after disk wipe');
+
+  // Restore both clients and stats on boot
+  await loadClientsFromFirestore();
+  await loadStatsFromFirestore();
+
+  const restoredFree = getClient(77665544);
+  assert.ok(restoredFree, 'Free user must be restored after server restart');
+  assert.strictEqual(restoredFree.firstName, 'FreeTest', 'Restored free user firstName must match');
+  assert(getStats().totalClients >= 2, 'Total clients count must be restored after restart');
+  assert(getStats().totalVideosSent > 0, 'Total videos sent count must not reset to 0 after restart');
+
+  // Cleanup temporary test user from Firestore and local cache so prod counts stay clean
+  await db.collection('clients').doc('77665544').delete();
+  const cleanedClients = JSON.parse(fs.readFileSync(clientsPath, 'utf8'));
+  delete cleanedClients['77665544'];
+  fs.writeFileSync(clientsPath, JSON.stringify(cleanedClients, null, 2));
+  fs.writeFileSync(statsPath, savedStats);
+}
+console.log('✅ Test 13 Passed: Free users & total client counts persist in Firestore across full restarts');
+
+// Clean up: Restore exact backup
+fs.writeFileSync(channelVideosPath, backupChannelVideosRaw, 'utf8');
 
 console.log('\n🎉 ALL TESTS PASSED SUCCESSFULLY!\n');
 process.exit(0);

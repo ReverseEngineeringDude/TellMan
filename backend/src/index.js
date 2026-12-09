@@ -7,7 +7,7 @@ import { createServer } from './server.js';
 import { getStats, loadClientsFromFirestore, loadStatsFromFirestore } from './storage.js';
 import { getVideoConfig } from './videoManager.js';
 import { getChannelVideoCount } from './channelManager.js';
-import { isFirestoreEnabled } from './firebase.js';
+import { isFirestoreEnabled, getFirestoreStatus } from './firebase.js';
 import { loadChannelsFromFirestore, getChannels } from './channelRegistry.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -98,7 +98,8 @@ async function main() {
     console.log(`   - Connected Channel:    ${channelName}`);
     console.log(`   - Joined Channels:      ${activeChannels.length} active (${channels.length} total)`);
     console.log(`   - Channel Videos Total: ${channelVideos}`);
-    console.log(`   - Cloud Database:       ${isFirestoreEnabled() ? '🟢 Google Cloud Firestore (Active)' : '⚪ Local JSON Storage'}`);
+    const fsStatus = getFirestoreStatus();
+    console.log(`   - Cloud Database:       ${fsStatus.enabled ? `🟢 Google Cloud Firestore (${fsStatus.projectId})` : `🔴 Local JSON Storage (${fsStatus.error || 'Not configured'})`}`);
     console.log(`   - Registered Clients:   ${stats.totalClients}`);
     console.log(`   - Active Subscribers:   ${stats.subscribedClients}`);
     console.log(`   - Total Videos Sent:    ${stats.totalVideosSent}`);
@@ -112,6 +113,7 @@ async function main() {
         'channel_post',
         'edited_channel_post',
         'callback_query',
+        'pre_checkout_query',
         'my_chat_member',
         'chat_member'
       ]

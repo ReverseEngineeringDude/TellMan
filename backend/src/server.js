@@ -15,7 +15,7 @@ import {
   broadcastRandomVideo,
   clearChannelVideos
 } from './channelManager.js';
-import { isFirestoreEnabled } from './firebase.js';
+import { isFirestoreEnabled, getFirestoreStatus } from './firebase.js';
 import { renderHealthPage } from './healthPage.js';
 import { getChannels, getChannel, setChannelStatus } from './channelRegistry.js';
 
@@ -45,11 +45,7 @@ export function createServer(bot) {
         id: bot?.botInfo?.id || '6557438353',
         channelId: process.env.CHANNEL_ID || '-1003865751619'
       },
-      database: {
-        enabled: isFirestoreEnabled(),
-        provider: isFirestoreEnabled() ? 'Google Cloud Firestore' : 'Local JSON Storage',
-        projectId: process.env.FIREBASE_PROJECT_ID || 'tellman-1a7ea'
-      },
+      database: getFirestoreStatus(),
       channelVideosCount: getChannelVideoCount(),
       channels: {
         total: allChannels.length,
