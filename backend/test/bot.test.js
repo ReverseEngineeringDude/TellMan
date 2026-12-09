@@ -246,6 +246,146 @@ if (isFirestoreEnabled()) {
 }
 console.log('✅ Test 13 Passed: Free users & total client counts persist in Firestore across full restarts');
 
+// Test 14: Admin broadcast announcement to all active users (text + blocked handling)
+const { broadcastMessageToAll } = await import('../src/broadcastManager.js');
+const statsBackupPath = path.join(__dirname, '../data/stats.json');
+const savedStatsForTest14 = fs.readFileSync(statsBackupPath, 'utf8');
+const deliveredTo = [];
+const mockBot = {
+  telegram: {
+    sendMessage: async (chatId, text) => {
+      if (String(chatId) === '99887766') {
+        deliveredTo.push({ chatId, text });
+        return { message_id: 1 };
+      }
+      throw new Error('Forbidden: bot was blocked by the user');
+    },
+    copyMessage: async (chatId) => ({ message_id: 2 })
+  }
+};
+
+const bcastSummary = await broadcastMessageToAll(mockBot, {
+  text: '🔧 Scheduled Maintenance tonight at 11 PM',
+  delayMs: 0
+});
+assert.ok(bcastSummary.sent >= 1, 'At least one active non-admin client should receive announcement');
+assert.strictEqual(deliveredTo[0].text, '🔧 Scheduled Maintenance tonight at 11 PM');
+fs.writeFileSync(statsBackupPath, savedStatsForTest14);
+console.log('✅ Test 14 Passed: Admin broadcast announcement delivers messages & tracks summary properly');
+
+// Backup settings & payments before feature tests
+const settingsPath = path.join(__dirname, '../data/settings.json');
+const paymentsPath = path.join(__dirname, '../data/payments.json');
+const clientsJsonPath = path.join(__dirname, '../data/clients.json');
+const savedSettingsRaw = fs.existsSync(settingsPath) ? fs.readFileSync(settingsPath, 'utf8') : null;
+const savedPaymentsRaw = fs.existsSync(paymentsPath) ? fs.readFileSync(paymentsPath, 'utf8') : '{}';
+const savedClientsRaw = fs.existsSync(clientsJsonPath) ? fs.readFileSync(clientsJsonPath, 'utf8') : '{}';
+
+// Test 15: User Blocklist (/ban & /unban)
+const {
+  banUser,
+  unbanUser,
+  isUserBanned,
+  getBannedUsers,
+  shouldProtectContentForUser,
+  updateBotSettings,
+  getRevenueAnalytics
+} = await import('../src/storage.js');
+
+registerClient({ id: 55443322, first_name: 'FreeSaver', username: 'freesaver' });
+banUser(55443322, 'Spam test');
+assert.strictEqual(isUserBanned(55443322), true, 'Banned user must be flagged as banned');
+assert.strictEqual(canUserAccessVideo(55443322).reason, 'banned', 'Banned user must be denied video access');
+assert.ok(getBannedUsers().some(u => String(u.id) === '55443322'), 'Banned user should appear in ban list');
+assert.ok(!getClients(true).some(u => String(u.id) === '55443322'), 'Banned user must be excluded from active broadcast clients');
+
+unbanUser(55443322);
+assert.strictEqual(isUserBanned(55443322), false, 'Unbanned user should no longer be banned');
+assert.strictEqual(canUserAccessVideo(55443322).allowed, true, 'Unbanned free user should regain trial access');
+console.log('✅ Test 15 Passed: User blocklist ban, unban, and access enforcement works');
+
+// Test 16: Content Protection Toggle (VIP can always save videos)
+updateBotSettings({ protectFreeVideos: true });
+assert.strictEqual(shouldProtectContentForUser(55443322), true, 'Free user videos should be protected when enabled');
+assert.strictEqual(shouldProtectContentForUser(99887766), false, 'VIP user videos must NOT be protected (premium can save)');
+updateBotSettings({ protectFreeVideos: false });
+assert.strictEqual(shouldProtectContentForUser(55443322), false, 'Free user videos unlocked when protection toggled off');
+updateBotSettings({ protectFreeVideos: true });
+console.log('✅ Test 16 Passed: Content protection toggle restricts free users while allowing VIP saves');
+
+// Test 17: Per-User Rate Limiting / Anti-Spam
+const { UserRateLimiter } = await import('../src/rateLimiter.js');
+const limiter = new UserRateLimiter();
+assert.strictEqual(limiter.check(55443322, 'video', 3000).allowed, true, 'First request should be allowed');
+const rapid = limiter.check(55443322, 'video', 3000);
+assert.strictEqual(rapid.allowed, false, 'Immediate repeat request must be rate limited');
+assert.ok(rapid.retryAfterSeconds >= 1, 'Retry-after seconds must be positive');
+assert.strictEqual(limiter.check(55443322, 'other_action', 3000).allowed, true, 'Separate action should have independent cooldown');
+console.log('✅ Test 17 Passed: Per-user rate limiter blocks rapid spam cleanly');
+
+// Test 18: Revenue & Payment Analytics
+const rev = getRevenueAnalytics();
+assert.ok(rev.totalStars >= 50, 'Total Stars earned should include paid subscription');
+assert.ok(rev.paidTransactions >= 1, 'Paid transactions count should be positive');
+assert.ok(typeof rev.conversionRate === 'number', 'Conversion rate should be computed');
+console.log('✅ Test 18 Passed: Revenue & payment analytics calculates earnings and conversions');
+
+// Test 19: Segmented Announcements (All vs Free vs VIP)
+const { filterRecipientsBySegment } = await import('../src/broadcastManager.js');
+const vipSeg = filterRecipientsBySegment('vip');
+const freeSeg = filterRecipientsBySegment('free');
+assert.ok(vipSeg.some(c => String(c.id) === '99887766'), 'VIP segment should include active VIP client');
+assert.ok(!vipSeg.some(c => String(c.id) === '55443322'), 'VIP segment must exclude free client');
+assert.ok(freeSeg.some(c => String(c.id) === '55443322'), 'Free segment should include free client');
+assert.ok(!freeSeg.some(c => String(c.id) === '99887766'), 'Free segment must exclude VIP client');
+console.log('✅ Test 19 Passed: Segmented announcements accurately split All / Free / VIP audiences');
+
+// Test 20: Auto Expiry Reminders (soon + expired, no duplicate sends)
+const { runExpiryReminderCheck } = await import('../src/expiryScheduler.js');
+const soonExpireMs = Date.now() + 45 * 60 * 1000; // 45 mins from now
+activateSubscription(55443322, {
+  plan: '1_day',
+  durationMs: 45 * 60 * 1000,
+  starsPaid: 50,
+  chargeId: 'test_expiry_soon_charge'
+});
+const reminderMessages = [];
+const mockReminderBot = {
+  telegram: {
+    sendMessage: async (chatId, text) => {
+      reminderMessages.push({ chatId: String(chatId), text });
+      return { message_id: 100 };
+    }
+  }
+};
+
+const firstRun = await runExpiryReminderCheck(mockReminderBot, { force: true });
+assert.ok(firstRun.soonSent >= 1, 'Should send expiring-soon reminder when <= 2h remain');
+assert.ok(reminderMessages.some(m => m.chatId === '55443322' && m.text.includes('Expiring Soon')));
+
+const secondRun = await runExpiryReminderCheck(mockReminderBot, { force: true });
+assert.strictEqual(secondRun.soonSent, 0, 'Should NOT duplicate expiring-soon reminder on subsequent check');
+
+// Simulate post-expiry check (2 hours after expiration)
+const postExpireCheck = await runExpiryReminderCheck(mockReminderBot, {
+  force: true,
+  nowMs: soonExpireMs + 2 * 60 * 60 * 1000
+});
+assert.ok(postExpireCheck.expiredSent >= 1, 'Should send expired notice after pass expires');
+assert.ok(reminderMessages.some(m => m.chatId === '55443322' && m.text.includes('Expired')));
+console.log('✅ Test 20 Passed: Auto expiry reminders notify before & after expiry without duplicates');
+
+// Clean up temporary test artifacts
+if (isFirestoreEnabled()) {
+  const db = getFirestoreDb();
+  await db.collection('clients').doc('55443322').delete().catch(() => {});
+  await db.collection('payments').doc('test_expiry_soon_charge').delete().catch(() => {});
+}
+fs.writeFileSync(clientsJsonPath, savedClientsRaw, 'utf8');
+fs.writeFileSync(paymentsPath, savedPaymentsRaw, 'utf8');
+if (savedSettingsRaw !== null) fs.writeFileSync(settingsPath, savedSettingsRaw, 'utf8');
+fs.writeFileSync(statsBackupPath, savedStatsForTest14);
+
 // Clean up: Restore exact backup
 fs.writeFileSync(channelVideosPath, backupChannelVideosRaw, 'utf8');
 

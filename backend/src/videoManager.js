@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { recordVideoSent, recordBroadcast, deactivateClient } from './storage.js';
+import { recordVideoSent, recordBroadcast, deactivateClient, shouldProtectContentForUser } from './storage.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -85,11 +85,16 @@ export async function sendVideoToClient(bot, chatId, options = {}) {
     // 1. Send "upload_video" typing action to indicate video is being prepared
     await bot.telegram.sendChatAction(chatId, 'upload_video').catch(() => {});
 
+    const protectContent = options.protectContent !== undefined
+      ? Boolean(options.protectContent)
+      : shouldProtectContentForUser(chatId);
+
     // 2. Send the video
     const sentMessage = await bot.telegram.sendVideo(chatId, videoPayload, {
       caption: caption,
       parse_mode: 'HTML',
       supports_streaming: true,
+      protect_content: protectContent,
       ...options.extra
     });
 

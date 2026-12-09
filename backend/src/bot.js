@@ -11,10 +11,19 @@ import {
   canUserAccessVideoAsync,
   incrementFreeVideoUsed,
   loadClientsFromFirestore,
-  loadStatsFromFirestore
+  loadStatsFromFirestore,
+  banUser,
+  unbanUser,
+  isUserBanned,
+  getBannedUsers,
+  getBotSettings,
+  updateBotSettings,
+  getRevenueAnalytics
 } from './storage.js';
 import { getFirestoreStatus } from './firebase.js';
 import { sendVideoToClient, broadcastVideo, getVideoConfig, setVideoConfig } from './videoManager.js';
+import { broadcastMessageToAll, filterRecipientsBySegment } from './broadcastManager.js';
+import { UserRateLimiter } from './rateLimiter.js';
 import {
   addChannelVideo,
   getChannelVideos,
@@ -78,12 +87,28 @@ export function createBot(token) {
 
   // In-memory conversation state for requests and admin replies
   const userSessions = new Map();
+  const rateLimiter = new UserRateLimiter();
 
-  // Middleware: Automatically register any non-bot user who interacts with the bot
+  // Middleware: Automatically register non-bot users & enforce User Blocklist
   bot.use(async (ctx, next) => {
     if (ctx.from && !ctx.from.is_bot) {
       registerClient(ctx.from);
       ctx.state.clientRegistered = true;
+
+      if (!isAdmin(ctx) && isUserBanned(ctx.from.id)) {
+        if (ctx.updateType === 'pre_checkout_query') {
+          await ctx.answerPreCheckoutQuery(false, 'Your account has been restricted by admin.').catch(() => {});
+          return;
+        }
+        if (ctx.updateType === 'callback_query') {
+          await ctx.answerCbQuery('⛔ Your account has been blocked by the administrator.', { show_alert: true }).catch(() => {});
+          return;
+        }
+        if (ctx.chat?.type === 'private') {
+          await ctx.reply('⛔ <b>Access Denied:</b> Your account has been blocked by the administrator.', { parse_mode: 'HTML' }).catch(() => {});
+        }
+        return;
+      }
     }
     return next();
   });
@@ -331,8 +356,17 @@ I deliver high-definition random videos directly from our Telegram channel.
     }
   });
 
-  // /random & /video commands with subscription paywall & group authorization
+  // /random & /video commands with rate limiting, subscription paywall & group authorization
   const handleRandomVideo = async (ctx) => {
+    // 0. Per-user Anti-Spam / Rate Limiting (admins bypass)
+    if (!isAdmin(ctx)) {
+      const cooldownSec = getBotSettings().rateLimitSeconds ?? 3;
+      const rl = rateLimiter.check(ctx.from?.id || ctx.chat?.id, 'video', cooldownSec * 1000);
+      if (!rl.allowed) {
+        return ctx.reply(`⏱️ Please wait <b>${rl.retryAfterSeconds}s</b> before requesting another video.`, { parse_mode: 'HTML' });
+      }
+    }
+
     // 1. Group / Channel authorization check
     if (ctx.chat.type === 'group' || ctx.chat.type === 'supergroup') {
       if (!isChannelApproved(ctx.chat.id)) {
@@ -350,6 +384,9 @@ I deliver high-definition random videos directly from our Telegram channel.
     const starsPrice = parseInt(process.env.STARS_1DAY_PRICE || '50', 10);
 
     if (!access.allowed) {
+      if (access.reason === 'banned') {
+        return ctx.reply('⛔ Your account has been blocked by the administrator.');
+      }
       const paywallMsg = `
 ⭐ <b>VIP Subscription Required</b>
 
@@ -547,6 +584,13 @@ Looking for a specific video, having payment issues, or have any question?
 
   // Forward the submitted request to admin
   const processUserRequest = async (ctx, userMessageText) => {
+    if (!isAdmin(ctx)) {
+      const rl = rateLimiter.check(ctx.from?.id, 'request', 20 * 1000);
+      if (!rl.allowed) {
+        userSessions.delete(ctx.from.id);
+        return ctx.reply(`⏱️ Please wait <b>${rl.retryAfterSeconds}s</b> before sending another request.`, { parse_mode: 'HTML', ...mainKeyboard });
+      }
+    }
     userSessions.delete(ctx.from.id);
 
     // Confirm to the user
@@ -580,7 +624,10 @@ ${escapeHtml(userMessageText || '(Media attached)')}
         await bot.telegram.sendMessage(adminChatId, adminAlert, {
           parse_mode: 'HTML',
           ...Markup.inlineKeyboard([
-            [Markup.button.callback('↩️ Reply to User', `admin_reply_${fromUser.id}`)]
+            [
+              Markup.button.callback('↩️ Reply to User', `admin_reply_${fromUser.id}`),
+              Markup.button.callback('🚫 Ban User', `admin_ban_${fromUser.id}`)
+            ]
           ])
         });
 
@@ -687,6 +734,8 @@ ${escapeHtml(userMessageText || '(Media attached)')}
         await loadClientsFromFirestore();
       }
       const globalStats = getStats();
+      const revenue = getRevenueAnalytics();
+      const settings = getBotSettings();
       const dbStatus = getFirestoreStatus();
       const videoCount = getChannelVideoCount();
       const allChannels = getChannels();
@@ -697,20 +746,41 @@ ${escapeHtml(userMessageText || '(Media attached)')}
         ? `🟢 Cloud Firestore (${escapeHtml(dbStatus.projectId || 'Active')})`
         : `🔴 Local Only (${escapeHtml(dbStatus.error || 'No Firestore credentials')})`;
 
+      const protectLabel = settings.protectFreeVideos
+        ? '🔒 Protect Free ON (VIP Can Save)'
+        : '🔓 Protect Free OFF (All Can Save)';
+      const reminderLabel = settings.expiryRemindersEnabled
+        ? '⏰ Expiry Alerts: ON'
+        : '🔕 Expiry Alerts: OFF';
+
       const adminStatsMsg = `
 👑 <b>Admin Control & Channel Stats</b>
 
 👥 <b>Total Clients:</b> ${globalStats.totalClients} (${freeClientsCount} Free / ${globalStats.subscribedClients} VIP)
+🚫 <b>Blocked Users:</b> ${globalStats.bannedClients || 0}
 🟢 <b>Active VIP Subscribers:</b> ${globalStats.subscribedClients}
+💰 <b>Stars Revenue:</b> ${revenue.totalStars} XTR (Today: ${revenue.todayStars} | Conv: ${revenue.conversionRate}%)
 📡 <b>Connected Channels:</b> ${activeChannels.length} active / ${allChannels.length} total
 📼 <b>Channel Videos in Catalog:</b> ${videoCount}
 🎥 <b>Total Videos Delivered:</b> ${globalStats.totalVideosSent}
 📢 <b>Broadcasts Completed:</b> ${globalStats.broadcastsCount}
+🛡️ <b>Free Content Lock:</b> ${settings.protectFreeVideos ? '🔒 Locked for Free / 🔓 VIP Can Save' : '🔓 Disabled'}
 🔥 <b>Database:</b> ${dbStatusLine}
 `.trim();
 
       const adminKeyboard = Markup.inlineKeyboard([
-        [Markup.button.callback('🎲 Broadcast Random to All', 'admin_prompt_bcast_random')],
+        [
+          Markup.button.callback('📣 Message All Users', 'admin_prompt_bcast_message'),
+          Markup.button.callback('🎲 Broadcast Video', 'admin_prompt_bcast_random')
+        ],
+        [
+          Markup.button.callback('💰 Revenue Analytics', 'admin_revenue'),
+          Markup.button.callback('🚫 Ban List', 'admin_ban_list')
+        ],
+        [
+          Markup.button.callback(protectLabel, 'admin_toggle_protect'),
+          Markup.button.callback(reminderLabel, 'admin_toggle_reminders')
+        ],
         [
           Markup.button.callback('📋 View Clients', 'admin_list_clients'),
           Markup.button.callback('📡 Joined Channels', 'admin_list_channels')
@@ -821,6 +891,11 @@ ${escapeHtml(userMessageText || '(Media attached)')}
    • /leave_channel &lt;id&gt; - Force bot to leave a channel or group
    • /reply &lt;user_id&gt; &lt;message&gt; - Reply directly to user
    • /grant_sub &lt;user_id&gt; [days] - Grant VIP subscription
+   • /announce [message] - Send segmented announcement (All / Free / VIP)
+   • /revenue - View Stars revenue &amp; payment analytics
+   • /ban &lt;user_id&gt; [reason] | /unban &lt;user_id&gt; | /banlist - Manage user blocklist
+   • /protect_free [on|off] - Toggle saving restriction on free videos (VIP always saves)
+   • /reminders [on|off] - Toggle auto VIP expiry reminders
    • /broadcast_random - Send a random video to all clients
    • /sync_channel &lt;min_id&gt; &lt;max_id&gt; - Scan channel message IDs
    • /clear_channel - Clear catalog`;
@@ -893,6 +968,29 @@ ${escapeHtml(userMessageText || '(Media attached)')}
       } catch (err) {
         return ctx.reply(`⚠️ Failed to deliver reply to user <code>${targetId}</code>: ${err.message}`, { parse_mode: 'HTML' });
       }
+    }
+
+    // 1b. Admin composing broadcast announcement to all/segmented users
+    if (isAdmin(ctx) && adminSession?.state === 'WAITING_ADMIN_BROADCAST') {
+      if (msg.text === '/cancel') {
+        userSessions.delete(ctx.from.id);
+        return ctx.reply('❌ Broadcast cancelled.', mainKeyboard);
+      }
+
+      if (msg.text && (msg.text.startsWith('/') || ['🎲 Random Video', '⭐ 1-Day Pass', '📊 My Stats', '📩 Request', '❓ Help'].includes(msg.text))) {
+        userSessions.delete(ctx.from.id);
+        return next();
+      }
+
+      const draft = msg.text
+        ? { text: `📢 <b>Announcement</b>\n\n${escapeHtml(msg.text)}` }
+        : { fromChatId: ctx.chat.id, messageId: msg.message_id };
+
+      const previewText = msg.text
+        ? `\n\n<b>Preview:</b>\n<blockquote>${escapeHtml(msg.text.slice(0, 350))}${msg.text.length > 350 ? '...' : ''}</blockquote>`
+        : '\n\n<b>Preview:</b> <i>Media/formatted message ready to copy to users.</i>';
+
+      return showBroadcastSegmentConfirm(ctx, draft, previewText);
     }
 
     // 2. User waiting to submit request / doubt
@@ -1041,6 +1139,322 @@ ${escapeHtml(userMessageText || '(Media attached)')}
     const clients = getClients(true);
     const results = await broadcastRandomVideo(bot, clients.map(c => c.id));
     await ctx.reply(`✅ Broadcast sent to ${results.sent} client(s).`);
+  });
+
+  // ==========================================
+  // ADMIN SEGMENTED ANNOUNCEMENTS
+  // ==========================================
+
+  const showBroadcastSegmentConfirm = async (ctx, draft, previewText) => {
+    await loadClientsFromFirestore();
+    const allRecipients = filterRecipientsBySegment('all');
+    const freeRecipients = filterRecipientsBySegment('free');
+    const vipRecipients = filterRecipientsBySegment('vip');
+
+    userSessions.set(ctx.from.id, {
+      state: 'PENDING_ADMIN_BROADCAST',
+      draft
+    });
+
+    return ctx.reply(
+      `📣 <b>Choose Target Audience &amp; Confirm Broadcast</b>\n\n` +
+      `• <b>All Users:</b> ${allRecipients.length}\n` +
+      `• <b>Free Users Only:</b> ${freeRecipients.length}\n` +
+      `• <b>VIP Users Only:</b> ${vipRecipients.length}` +
+      previewText,
+      {
+        parse_mode: 'HTML',
+        ...Markup.inlineKeyboard([
+          [Markup.button.callback(`📣 Send to ALL (${allRecipients.length})`, 'admin_confirm_bcast_all')],
+          [
+            Markup.button.callback(`🆓 Free Only (${freeRecipients.length})`, 'admin_confirm_bcast_free'),
+            Markup.button.callback(`⭐ VIP Only (${vipRecipients.length})`, 'admin_confirm_bcast_vip')
+          ],
+          [Markup.button.callback('❌ Cancel', 'admin_cancel_bcast_message')]
+        ])
+      }
+    );
+  };
+
+  const promptAdminBroadcastMessage = async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply('⛔ Admin only.');
+
+    await loadClientsFromFirestore();
+    const allRecipients = filterRecipientsBySegment('all');
+    const freeRecipients = filterRecipientsBySegment('free');
+    const vipRecipients = filterRecipientsBySegment('vip');
+
+    if (allRecipients.length === 0) {
+      return ctx.reply('⚠️ No active non-banned users found to message yet.');
+    }
+
+    userSessions.set(ctx.from.id, { state: 'WAITING_ADMIN_BROADCAST' });
+
+    return ctx.reply(
+      `📣 <b>Send Segmented Announcement / Notice</b>\n\n` +
+      `👥 <b>Available Audiences:</b> ${allRecipients.length} Total (${freeRecipients.length} Free / ${vipRecipients.length} VIP)\n\n` +
+      `✍️ <b>Send your message below!</b>\n` +
+      `<i>Send text (maintenance, giveaway, promo) or any photo/video/document with caption. Next, choose All, Free Only, or VIP Only.</i>\n\n` +
+      `<i>Type /cancel anytime to abort.</i>`,
+      {
+        parse_mode: 'HTML',
+        ...Markup.inlineKeyboard([
+          [Markup.button.callback('❌ Cancel', 'admin_cancel_bcast_message')]
+        ])
+      }
+    );
+  };
+
+  bot.command(['announce', 'msgall', 'send_all'], async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply('⛔ Only admins can send announcements.');
+
+    const text = ctx.message.text.replace(/^\/(announce|msgall|send_all)(@\w+)?\s*/i, '').trim();
+    if (!text) {
+      return promptAdminBroadcastMessage(ctx);
+    }
+
+    const previewText = `\n\n<b>Preview:</b>\n<blockquote>${escapeHtml(text.slice(0, 350))}${text.length > 350 ? '...' : ''}</blockquote>`;
+    return showBroadcastSegmentConfirm(
+      ctx,
+      { text: `📢 <b>Announcement</b>\n\n${escapeHtml(text)}` },
+      previewText
+    );
+  });
+
+  bot.action('admin_prompt_bcast_message', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    await ctx.answerCbQuery();
+    await promptAdminBroadcastMessage(ctx);
+  });
+
+  bot.action('admin_cancel_bcast_message', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    userSessions.delete(ctx.from.id);
+    await ctx.answerCbQuery('Cancelled');
+    await ctx.reply('❌ Announcement broadcast cancelled.');
+  });
+
+  bot.action(/^admin_confirm_bcast_(all|free|vip|message)$/, async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+
+    const rawSeg = ctx.match[1];
+    const segment = rawSeg === 'message' ? 'all' : rawSeg;
+    const session = userSessions.get(ctx.from.id);
+    if (!session || session.state !== 'PENDING_ADMIN_BROADCAST' || !session.draft) {
+      await ctx.answerCbQuery('Draft expired');
+      return ctx.reply('⚠️ Broadcast draft expired. Use /announce or tap 📣 Message All Users to start again.');
+    }
+
+    const draft = session.draft;
+    userSessions.delete(ctx.from.id);
+    await ctx.answerCbQuery(`Sending to ${segment.toUpperCase()}...`);
+
+    const segmentLabel = segment === 'vip' ? 'VIP Users' : (segment === 'free' ? 'Free Users' : 'All Active Users');
+    const statusMsg = await ctx.reply(`📣 Sending announcement to <b>${segmentLabel}</b>...`, { parse_mode: 'HTML' });
+
+    const summary = await broadcastMessageToAll(bot, draft, {
+      segment,
+      onProgress: async (done, total, partial) => {
+        await bot.telegram.editMessageText(
+          ctx.chat.id,
+          statusMsg.message_id,
+          undefined,
+          `📣 Sending to ${segmentLabel}... (${done}/${total}) • Delivered: ${partial.sent}`
+        ).catch(() => {});
+      }
+    });
+
+    await ctx.reply(
+      `✅ <b>Announcement Broadcast Completed!</b>\n\n` +
+      `• <b>Audience Segment:</b> ${segmentLabel}\n` +
+      `• <b>Total Targeted:</b> ${summary.total}\n` +
+      `• <b>Successfully Delivered:</b> ${summary.sent}\n` +
+      `• <b>Blocked / Deactivated:</b> ${summary.blocked}\n` +
+      `• <b>Other Failures:</b> ${Math.max(0, summary.failed - summary.blocked)}`,
+      { parse_mode: 'HTML' }
+    );
+  });
+
+  // ==========================================
+  // ADMIN REVENUE, BLOCKLIST & PROTECTION TOOLS
+  // ==========================================
+
+  const showRevenueAnalytics = async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply('⛔ Admin only.');
+    const rev = getRevenueAnalytics();
+
+    let msg = `
+💰 <b>Revenue &amp; Payment Analytics</b>
+
+⭐ <b>All-Time Stars Earned:</b> <code>${rev.totalStars} XTR</code>
+📅 <b>Today (24h):</b> <code>${rev.todayStars} XTR</code>
+📆 <b>Last 7 Days:</b> <code>${rev.weekStars} XTR</code>
+🗓️ <b>Last 30 Days:</b> <code>${rev.monthStars} XTR</code>
+
+📊 <b>Conversions &amp; Orders:</b>
+• <b>Paid Orders:</b> ${rev.paidTransactions} (${rev.giftTransactions} admin gifts)
+• <b>Unique Paid Buyers:</b> ${rev.paidBuyersCount} / ${rev.totalClients} users
+• <b>Conversion Rate:</b> <code>${rev.conversionRate}%</code>
+• <b>Currently Active VIPs:</b> ${rev.activeVipCount}
+`.trim();
+
+    if (rev.topBuyers.length > 0) {
+      msg += `\n\n🏆 <b>Top Supporters:</b>\n`;
+      rev.topBuyers.forEach((b, idx) => {
+        const name = escapeHtml(b.firstName || b.chatId);
+        const handle = b.username ? ` (${escapeHtml(b.username)})` : '';
+        msg += `${idx + 1}. <b>${name}</b>${handle} — <code>${b.totalStars} XTR</code> (${b.purchases}x)\n`;
+      });
+    }
+
+    await ctx.reply(msg, { parse_mode: 'HTML' });
+  };
+
+  bot.command(['revenue', 'analytics', 'earnings'], showRevenueAnalytics);
+  bot.action('admin_revenue', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    await ctx.answerCbQuery();
+    await showRevenueAnalytics(ctx);
+  });
+
+  const showBanList = async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply('⛔ Admin only.');
+    const banned = getBannedUsers();
+    if (banned.length === 0) {
+      return ctx.reply('✅ <b>User Blocklist is empty.</b>\n\nUse <code>/ban &lt;user_id&gt; [reason]</code> to block a user.', { parse_mode: 'HTML' });
+    }
+
+    let text = `🚫 <b>Blocked Users (${banned.length}):</b>\n\n`;
+    const buttons = [];
+    banned.slice(0, 20).forEach((u, i) => {
+      const name = escapeHtml(u.firstName || 'User');
+      const handle = u.username ? ` (${escapeHtml(u.username)})` : '';
+      text += `${i + 1}. <b>${name}</b>${handle} — <code>${u.id}</code>\n   <i>Reason: ${escapeHtml(u.banReason || 'Blocked by admin')}</i>\n`;
+      buttons.push([Markup.button.callback(`✅ Unban ${name.slice(0, 14)} (${u.id})`, `admin_unban_${u.id}`)]);
+    });
+
+    await ctx.reply(text, { parse_mode: 'HTML', ...Markup.inlineKeyboard(buttons) });
+  };
+
+  bot.command(['banlist', 'banned', 'blocklist'], showBanList);
+  bot.action('admin_ban_list', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    await ctx.answerCbQuery();
+    await showBanList(ctx);
+  });
+
+  bot.command('ban', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply('⛔ Admin only.');
+    const parts = ctx.message.text.split(' ').filter(Boolean);
+    const targetId = parts[1];
+    const reason = parts.slice(2).join(' ') || 'Blocked by admin';
+
+    if (!targetId) {
+      return ctx.reply('Usage: <code>/ban &lt;user_id&gt; [reason]</code>', { parse_mode: 'HTML' });
+    }
+    if (adminChatId && String(targetId) === adminChatId) {
+      return ctx.reply('⚠️ You cannot ban the admin account.');
+    }
+
+    const user = banUser(targetId, reason);
+    return ctx.reply(
+      `🚫 User <b>${escapeHtml(user.firstName || targetId)}</b> (<code>${targetId}</code>) has been blocked.\n` +
+      `Reason: <i>${escapeHtml(reason)}</i>`,
+      { parse_mode: 'HTML' }
+    );
+  });
+
+  bot.command('unban', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply('⛔ Admin only.');
+    const parts = ctx.message.text.split(' ').filter(Boolean);
+    const targetId = parts[1];
+
+    if (!targetId) {
+      return ctx.reply('Usage: <code>/unban &lt;user_id&gt;</code>', { parse_mode: 'HTML' });
+    }
+
+    const user = unbanUser(targetId);
+    if (!user) {
+      return ctx.reply(`⚠️ User <code>${targetId}</code> was not found in database.`, { parse_mode: 'HTML' });
+    }
+
+    return ctx.reply(`✅ User <b>${escapeHtml(user.firstName || targetId)}</b> (<code>${targetId}</code>) has been unbanned!`, { parse_mode: 'HTML' });
+  });
+
+  bot.action(/^admin_ban_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    const targetId = ctx.match[1];
+    if (adminChatId && String(targetId) === adminChatId) {
+      return ctx.answerCbQuery('Cannot ban admin');
+    }
+    const user = banUser(targetId, 'Blocked from user request');
+    await ctx.answerCbQuery('User banned');
+    await ctx.reply(`🚫 User <b>${escapeHtml(user.firstName || targetId)}</b> (<code>${targetId}</code>) has been added to the blocklist.`, { parse_mode: 'HTML' });
+  });
+
+  bot.action(/^admin_unban_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    const targetId = ctx.match[1];
+    const user = unbanUser(targetId);
+    await ctx.answerCbQuery('User unbanned');
+    await ctx.reply(`✅ User <b>${escapeHtml(user?.firstName || targetId)}</b> (<code>${targetId}</code>) has been unbanned!`, { parse_mode: 'HTML' });
+  });
+
+  bot.command('protect_free', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply('⛔ Admin only.');
+    const arg = ctx.message.text.split(' ').filter(Boolean)[1]?.toLowerCase();
+    const current = getBotSettings().protectFreeVideos;
+    const nextVal = arg === 'on' ? true : (arg === 'off' ? false : !current);
+
+    updateBotSettings({ protectFreeVideos: nextVal });
+    return ctx.reply(
+      nextVal
+        ? '🔒 <b>Free Content Protection: ON</b>\nFree users CANNOT forward/save videos.\n🔓 <b>VIP / Subscribed users CAN save videos!</b>'
+        : '🔓 <b>Free Content Protection: OFF</b>\nAll users (free & VIP) can save/forward videos.',
+      { parse_mode: 'HTML' }
+    );
+  });
+
+  bot.action('admin_toggle_protect', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    const current = getBotSettings().protectFreeVideos;
+    const nextVal = !current;
+    updateBotSettings({ protectFreeVideos: nextVal });
+    await ctx.answerCbQuery(nextVal ? 'Free Protection ON (VIP can save)' : 'Free Protection OFF');
+    await ctx.reply(
+      nextVal
+        ? '🔒 <b>Free Content Protection: ON</b>\nFree users cannot save/forward videos, while <b>VIP users can save videos</b>.'
+        : '🔓 <b>Free Content Protection: OFF</b>\nAll users can now save videos.',
+      { parse_mode: 'HTML' }
+    );
+  });
+
+  bot.command('reminders', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply('⛔ Admin only.');
+    const arg = ctx.message.text.split(' ').filter(Boolean)[1]?.toLowerCase();
+    const current = getBotSettings().expiryRemindersEnabled;
+    const nextVal = arg === 'on' ? true : (arg === 'off' ? false : !current);
+    updateBotSettings({ expiryRemindersEnabled: nextVal });
+    return ctx.reply(
+      nextVal
+        ? '⏰ <b>Auto Expiry Reminders: ON</b>\nVIP users will receive alerts ~2 hours before expiry and upon expiration.'
+        : '🔕 <b>Auto Expiry Reminders: OFF</b>',
+      { parse_mode: 'HTML' }
+    );
+  });
+
+  bot.action('admin_toggle_reminders', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    const current = getBotSettings().expiryRemindersEnabled;
+    const nextVal = !current;
+    updateBotSettings({ expiryRemindersEnabled: nextVal });
+    await ctx.answerCbQuery(nextVal ? 'Expiry Reminders ON' : 'Expiry Reminders OFF');
+    await ctx.reply(
+      nextVal
+        ? '⏰ <b>Auto Expiry Reminders: ON</b>'
+        : '🔕 <b>Auto Expiry Reminders: OFF</b>',
+      { parse_mode: 'HTML' }
+    );
   });
 
   // /sync_channel <min_id> <max_id>: Scan a range of message IDs in the channel

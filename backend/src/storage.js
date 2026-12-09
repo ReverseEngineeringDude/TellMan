@@ -9,6 +9,14 @@ const __dirname = path.dirname(__filename);
 const DATA_DIR = path.join(__dirname, '../data');
 const CLIENTS_FILE = path.join(DATA_DIR, 'clients.json');
 const STATS_FILE = path.join(DATA_DIR, 'stats.json');
+const PAYMENTS_FILE = path.join(DATA_DIR, 'payments.json');
+const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
+
+const DEFAULT_SETTINGS = {
+  protectFreeVideos: process.env.PROTECT_FREE_VIDEOS !== 'false',
+  rateLimitSeconds: parseInt(process.env.RATE_LIMIT_SECONDS || '3', 10),
+  expiryRemindersEnabled: process.env.EXPIRY_REMINDERS_ENABLED !== 'false'
+};
 
 // Ensure data directory exists
 if (!fs.existsSync(DATA_DIR)) {
@@ -22,6 +30,14 @@ if (!fs.existsSync(CLIENTS_FILE)) {
 
 if (!fs.existsSync(STATS_FILE)) {
   fs.writeFileSync(STATS_FILE, JSON.stringify({ videosSent: 0, broadcastsSent: 0 }, null, 2));
+}
+
+if (!fs.existsSync(PAYMENTS_FILE)) {
+  fs.writeFileSync(PAYMENTS_FILE, JSON.stringify({}, null, 2));
+}
+
+if (!fs.existsSync(SETTINGS_FILE)) {
+  fs.writeFileSync(SETTINGS_FILE, JSON.stringify(DEFAULT_SETTINGS, null, 2));
 }
 
 function readJsonFile(filePath, defaultValue) {
@@ -56,9 +72,6 @@ function pickBestSubscription(subA, subB) {
   return expA >= expB ? subA : subB;
 }
 
-/**
- * Pick earlier/later ISO date strings safely
- */
 function pickEarlierDate(a, b) {
   if (!a) return b || null;
   if (!b) return a;
@@ -71,9 +84,6 @@ function pickLaterDate(a, b) {
   return new Date(a).getTime() >= new Date(b).getTime() ? a : b;
 }
 
-/**
- * Sync stats/global document to Firestore
- */
 function syncStatsToFirestore(stats) {
   if (!isFirestoreEnabled()) return;
   const db = getFirestoreDb();
@@ -87,17 +97,13 @@ function syncStatsToFirestore(stats) {
     });
 }
 
-/**
- * Async sync helper to Firestore with single retry (fire-and-forget so Telegraf never blocks)
- */
 function syncClientToFirestore(clientData) {
   if (!isFirestoreEnabled() || !clientData?.id) return Promise.resolve(false);
   const db = getFirestoreDb();
   if (!db) return Promise.resolve(false);
 
   const payload = { ...clientData };
-  // CRITICAL PROTECTION: Never overwrite an active VIP subscription in Cloud Firestore with null/inactive
-  // when a fresh server only has partial local cache.
+  // Protect active cloud subscription from being wiped by null/inactive local cache
   if (!payload.subscription || !payload.subscription.isActive) {
     delete payload.subscription;
   }
@@ -115,6 +121,19 @@ function syncClientToFirestore(clientData) {
           console.error(`[FirestoreSyncError] Retry failed for client ${clientData.id}:`, retryErr.message);
           return false;
         });
+    });
+}
+
+function syncPaymentToFirestore(paymentRecord) {
+  if (!isFirestoreEnabled() || !paymentRecord?.chargeId) return;
+  const db = getFirestoreDb();
+  if (!db) return;
+
+  db.collection('payments')
+    .doc(String(paymentRecord.chargeId))
+    .set(paymentRecord, { merge: true })
+    .catch(err => {
+      console.error(`[FirestoreSyncError] Failed to sync payment ${paymentRecord.chargeId}:`, err.message);
     });
 }
 
@@ -144,6 +163,13 @@ export async function loadClientsFromFirestore() {
         lastName: remote.lastName || local.lastName || '',
         username: remote.username || local.username || '',
         isActive: remote.isActive !== undefined ? remote.isActive : (local.isActive !== false),
+        isBanned: remote.isBanned !== undefined ? Boolean(remote.isBanned) : Boolean(local.isBanned),
+        bannedAt: remote.bannedAt || local.bannedAt || null,
+        banReason: remote.banReason || local.banReason || null,
+        reminderState: {
+          ...(local.reminderState || {}),
+          ...(remote.reminderState || {})
+        },
         firstSeen: pickEarlierDate(remote.firstSeen, local.firstSeen),
         lastSeen: pickLaterDate(remote.lastSeen, local.lastSeen),
         subscription: pickBestSubscription(remote.subscription, local.subscription),
@@ -156,7 +182,6 @@ export async function loadClientsFromFirestore() {
     writeJsonFile(CLIENTS_FILE, localClients);
     console.log(`✅ [Firestore] Synced ${snapshot.size} client(s) from Cloud Firestore (Total local+cloud: ${Object.keys(localClients).length}).`);
 
-    // Push any local-only clients back up to Firestore so no user is left unsaved
     const missingRemote = Object.entries(localClients).filter(([id]) => !remoteIds.has(id));
     if (missingRemote.length > 0) {
       await Promise.all(missingRemote.map(([, client]) => syncClientToFirestore(client)));
@@ -197,6 +222,85 @@ export async function loadStatsFromFirestore() {
 }
 
 /**
+ * Initial load of payment records from Firestore on startup
+ */
+export async function loadPaymentsFromFirestore() {
+  if (!isFirestoreEnabled()) return;
+  const db = getFirestoreDb();
+  if (!db) return;
+
+  try {
+    const snapshot = await db.collection('payments').get();
+    const localPayments = readJsonFile(PAYMENTS_FILE, {});
+    const remoteIds = new Set();
+
+    snapshot.forEach(doc => {
+      remoteIds.add(doc.id);
+      localPayments[doc.id] = { ...(localPayments[doc.id] || {}), ...doc.data() };
+    });
+
+    writeJsonFile(PAYMENTS_FILE, localPayments);
+    console.log(`✅ [Firestore] Synced ${snapshot.size} payment record(s) from Cloud Firestore.`);
+
+    const missingRemote = Object.entries(localPayments).filter(([id]) => !remoteIds.has(id));
+    if (missingRemote.length > 0) {
+      missingRemote.forEach(([, rec]) => syncPaymentToFirestore(rec));
+    }
+  } catch (err) {
+    console.error('⚠️ [Firestore] Error syncing payments on boot:', err.message);
+  }
+}
+
+/**
+ * Initial load of bot runtime settings from Firestore on startup
+ */
+export async function loadSettingsFromFirestore() {
+  if (!isFirestoreEnabled()) return;
+  const db = getFirestoreDb();
+  if (!db) return;
+
+  try {
+    const doc = await db.collection('settings').doc('bot').get();
+    const local = readJsonFile(SETTINGS_FILE, DEFAULT_SETTINGS);
+    if (doc.exists) {
+      const merged = { ...DEFAULT_SETTINGS, ...local, ...doc.data() };
+      writeJsonFile(SETTINGS_FILE, merged);
+      console.log(`✅ [Firestore] Synced bot settings from Cloud Firestore (protectFreeVideos: ${merged.protectFreeVideos}).`);
+    } else {
+      const merged = { ...DEFAULT_SETTINGS, ...local };
+      writeJsonFile(SETTINGS_FILE, merged);
+      await db.collection('settings').doc('bot').set(merged, { merge: true }).catch(() => {});
+    }
+  } catch (err) {
+    console.error('⚠️ [Firestore] Error syncing settings on boot:', err.message);
+  }
+}
+
+export function getBotSettings() {
+  const stored = readJsonFile(SETTINGS_FILE, {});
+  return { ...DEFAULT_SETTINGS, ...stored };
+}
+
+export function updateBotSettings(patch = {}) {
+  const current = getBotSettings();
+  const updated = {
+    ...current,
+    ...patch,
+    updatedAt: new Date().toISOString()
+  };
+  writeJsonFile(SETTINGS_FILE, updated);
+
+  if (isFirestoreEnabled()) {
+    const db = getFirestoreDb();
+    db?.collection('settings').doc('bot').set(updated, { merge: true }).catch(err => {
+      console.error('[FirestoreSyncError] Failed to sync bot settings:', err.message);
+    });
+  }
+
+  return updated;
+}
+
+/**
  * Register or update ANY client (free or paid) and persist to Cloud Firestore
  */
 export function registerClient(user) {
@@ -215,6 +319,9 @@ export function registerClient(user) {
     lastName: user.last_name || existing?.lastName || '',
     username: user.username ? `@${user.username.replace(/^@/, '')}` : (existing?.username || ''),
     isActive: true,
+    isBanned: Boolean(existing?.isBanned),
+    bannedAt: existing?.bannedAt || null,
+    banReason: existing?.banReason || null,
     firstSeen: existing?.firstSeen || now,
     lastSeen: now,
     videosReceived: existing?.videosReceived || 0,
@@ -235,6 +342,62 @@ export function registerClient(user) {
   }
 
   return clients[idStr];
+}
+
+/**
+ * User Blocklist management
+ */
+export function banUser(chatId, reason = 'Blocked by admin') {
+  const clients = readJsonFile(CLIENTS_FILE, {});
+  const idStr = String(chatId);
+  const now = new Date().toISOString();
+
+  if (!clients[idStr]) {
+    clients[idStr] = {
+      id: Number(chatId) || chatId,
+      firstName: 'Unknown',
+      lastName: '',
+      username: '',
+      isActive: true,
+      firstSeen: now,
+      lastSeen: now,
+      videosReceived: 0,
+      seenVideos: [],
+      subscription: null,
+      freeVideosUsed: 0
+    };
+  }
+
+  clients[idStr].isBanned = true;
+  clients[idStr].bannedAt = now;
+  clients[idStr].banReason = reason;
+  writeJsonFile(CLIENTS_FILE, clients);
+  syncClientToFirestore(clients[idStr]);
+  return clients[idStr];
+}
+
+export function unbanUser(chatId) {
+  const clients = readJsonFile(CLIENTS_FILE, {});
+  const idStr = String(chatId);
+  if (!clients[idStr]) return null;
+
+  clients[idStr].isBanned = false;
+  clients[idStr].bannedAt = null;
+  clients[idStr].banReason = null;
+  writeJsonFile(CLIENTS_FILE, clients);
+  syncClientToFirestore(clients[idStr]);
+  return clients[idStr];
+}
+
+export function isUserBanned(chatId) {
+  const adminId = process.env.ADMIN_CHAT_ID ? String(process.env.ADMIN_CHAT_ID) : null;
+  if (adminId && String(chatId) === adminId) return false;
+  const client = getClient(chatId);
+  return Boolean(client?.isBanned);
+}
+
+export function getBannedUsers() {
+  return getClients(false).filter(c => Boolean(c.isBanned));
 }
 
 /**
@@ -259,7 +422,7 @@ export function getClients(activeOnly = false) {
   const clients = readJsonFile(CLIENTS_FILE, {});
   const list = Object.values(clients);
   if (activeOnly) {
-    return list.filter(c => c.isActive !== false);
+    return list.filter(c => c.isActive !== false && !c.isBanned);
   }
   return list;
 }
@@ -293,14 +456,11 @@ export function recordVideoSent(chatId, videoId = null) {
     syncClientToFirestore(clients[idStr]);
   }
 
-  // Update global stats
   const stats = readJsonFile(STATS_FILE, { videosSent: 0, broadcastsSent: 0 });
   stats.videosSent = (stats.videosSent || 0) + 1;
   stats.totalClients = Object.keys(clients).length;
   stats.lastSentAt = new Date().toISOString();
   writeJsonFile(STATS_FILE, stats);
-
-  // Sync stats to Firestore
   syncStatsToFirestore(stats);
 }
 
@@ -325,6 +485,7 @@ export function activateSubscription(chatId, { plan = '1_day', durationMs = 24 *
   }
 
   const expiresAt = new Date(baseTime + durationMs).toISOString();
+  const effectiveChargeId = chargeId || `pay_${idStr}_${now}`;
 
   existing.subscription = {
     isActive: true,
@@ -332,26 +493,56 @@ export function activateSubscription(chatId, { plan = '1_day', durationMs = 24 *
     activatedAt: new Date(now).toISOString(),
     expiresAt,
     starsPaid,
-    chargeId
+    chargeId: effectiveChargeId
+  };
+
+  // Reset expiry reminder flags for the new/extended cycle
+  existing.reminderState = {
+    soonSentForExpiresAt: null,
+    expiredSentForExpiresAt: null
   };
 
   writeJsonFile(CLIENTS_FILE, clients);
   syncClientToFirestore(existing);
 
-  // Also record payment record in Firestore
-  if (isFirestoreEnabled() && chargeId) {
-    const db = getFirestoreDb();
-    db?.collection('payments').doc(chargeId).set({
-      chatId: String(chatId),
-      plan,
-      starsPaid,
-      chargeId,
-      paidAt: new Date().toISOString(),
-      expiresAt
-    }).catch(() => {});
-  }
+  const paymentRecord = {
+    chatId: idStr,
+    firstName: existing.firstName || '',
+    username: existing.username || '',
+    plan,
+    starsPaid: Number(starsPaid) || 0,
+    chargeId: effectiveChargeId,
+    paidAt: new Date(now).toISOString(),
+    expiresAt
+  };
+
+  const payments = readJsonFile(PAYMENTS_FILE, {});
+  payments[effectiveChargeId] = paymentRecord;
+  writeJsonFile(PAYMENTS_FILE, payments);
+  syncPaymentToFirestore(paymentRecord);
 
   return existing.subscription;
+}
+
+/**
+ * Mark an expiry reminder ('soon' or 'expired') as sent for a subscription expiration timestamp
+ */
+export function markExpiryReminderSent(chatId, type, expiresAt) {
+  const clients = readJsonFile(CLIENTS_FILE, {});
+  const idStr = String(chatId);
+  if (!clients[idStr]) return;
+
+  if (!clients[idStr].reminderState) {
+    clients[idStr].reminderState = {};
+  }
+  if (type === 'soon') {
+    clients[idStr].reminderState.soonSentForExpiresAt = expiresAt;
+  } else if (type === 'expired') {
+    clients[idStr].reminderState.expiredSentForExpiresAt = expiresAt;
+  }
+
+  writeJsonFile(CLIENTS_FILE, clients);
+  syncClientToFirestore(clients[idStr]);
 }
 
 /**
@@ -406,7 +597,6 @@ export async function getSubscriptionStatusAsync(chatId) {
   const status = getSubscriptionStatus(chatId);
   if (status.isSubscribed) return status;
 
-  // Fallback: Check Firestore directly to restore any client (free or paid) if missing or stale locally
   if (isFirestoreEnabled()) {
     try {
       const db = getFirestoreDb();
@@ -419,6 +609,7 @@ export async function getSubscriptionStatusAsync(chatId) {
         clients[String(chatId)] = {
           ...local,
           ...data,
+          isBanned: data.isBanned !== undefined ? Boolean(data.isBanned) : Boolean(local.isBanned),
           subscription: pickBestSubscription(data.subscription, local.subscription),
           videosReceived: Math.max(data.videosReceived || 0, local.videosReceived || 0),
           freeVideosUsed: Math.max(data.freeVideosUsed || 0, local.freeVideosUsed || 0),
@@ -454,6 +645,10 @@ export async function getSubscriptionStatusAsync(chatId) {
  * Async version of canUserAccessVideo with live Firestore fallback
  */
 export async function canUserAccessVideoAsync(chatId) {
+  if (isUserBanned(chatId)) {
+    return { allowed: false, reason: 'banned', status: { isSubscribed: false } };
+  }
+
   const status = await getSubscriptionStatusAsync(chatId);
   if (status.isSubscribed) {
     return { allowed: true, reason: 'subscribed', status };
@@ -474,6 +669,10 @@ export async function canUserAccessVideoAsync(chatId) {
  * Determine if user can watch video (subscription or free trial)
  */
 export function canUserAccessVideo(chatId) {
+  if (isUserBanned(chatId)) {
+    return { allowed: false, reason: 'banned', status: { isSubscribed: false } };
+  }
+
   const status = getSubscriptionStatus(chatId);
   if (status.isSubscribed) {
     return { allowed: true, reason: 'subscribed', status };
@@ -488,6 +687,18 @@ export function canUserAccessVideo(chatId) {
   }
 
   return { allowed: false, reason: 'subscription_required', status };
+}
+
+/**
+ * Determine whether content protection (prevent saving/forwarding) applies to this recipient.
+ * Premium (subscribed) users and admins can ALWAYS save videos (protect_content = false).
+ */
+export function shouldProtectContentForUser(chatId) {
+  const settings = getBotSettings();
+  if (!settings.protectFreeVideos) return false;
+  const sub = getSubscriptionStatus(chatId);
+  if (sub.isSubscribed || sub.isAdmin) return false;
+  return true;
 }
 
 /**
@@ -524,13 +735,94 @@ export function recordBroadcast(recipientCount) {
 }
 
 /**
+ * Revenue & Payment Analytics computed from payments + clients records
+ */
+export function getRevenueAnalytics() {
+  const payments = Object.values(readJsonFile(PAYMENTS_FILE, {}));
+  const clients = getClients(false);
+  const now = Date.now();
+  const oneDayAgo = now - 24 * 60 * 60 * 1000;
+  const sevenDaysAgo = now - 7 * 24 * 60 * 60 * 1000;
+  const thirtyDaysAgo = now - 30 * 24 * 60 * 60 * 1000;
+
+  let totalStars = 0;
+  let todayStars = 0;
+  let weekStars = 0;
+  let monthStars = 0;
+  let paidTransactions = 0;
+  let giftTransactions = 0;
+  const buyerMap = new Map();
+
+  for (const p of payments) {
+    const stars = Number(p.starsPaid) || 0;
+    const ts = p.paidAt ? new Date(p.paidAt).getTime() : 0;
+
+    totalStars += stars;
+    if (stars > 0) {
+      paidTransactions++;
+      if (ts >= oneDayAgo) todayStars += stars;
+      if (ts >= sevenDaysAgo) weekStars += stars;
+      if (ts >= thirtyDaysAgo) monthStars += stars;
+
+      const prev = buyerMap.get(String(p.chatId)) || {
+        chatId: String(p.chatId),
+        firstName: p.firstName || '',
+        username: p.username || '',
+        totalStars: 0,
+        purchases: 0
+      };
+      prev.totalStars += stars;
+      prev.purchases += 1;
+      buyerMap.set(String(p.chatId), prev);
+    } else {
+      giftTransactions++;
+    }
+  }
+
+  const activeVipCount = clients.filter(
+    c => c.subscription?.expiresAt && new Date(c.subscription.expiresAt).getTime() > now
+  ).length;
+  const paidBuyersCount = buyerMap.size;
+  const totalClients = clients.length;
+  const conversionRate = totalClients > 0
+    ? Number(((paidBuyersCount / totalClients) * 100).toFixed(1))
+    : 0;
+
+  const topBuyers = Array.from(buyerMap.values())
+    .sort((a, b) => b.totalStars - a.totalStars)
+    .slice(0, 5);
+
+  const recentPayments = [...payments]
+    .sort((a, b) => (new Date(b.paidAt || 0).getTime()) - (new Date(a.paidAt || 0).getTime()))
+    .slice(0, 10);
+
+  return {
+    totalStars,
+    todayStars,
+    weekStars,
+    monthStars,
+    totalTransactions: payments.length,
+    paidTransactions,
+    giftTransactions,
+    paidBuyersCount,
+    activeVipCount,
+    totalClients,
+    conversionRate,
+    topBuyers,
+    recentPayments
+  };
+}
+
+/**
  * Get overall bot statistics
  */
 export function getStats() {
   const clients = getClients(false);
-  const activeClients = clients.filter(c => c.isActive !== false);
+  const activeClients = clients.filter(c => c.isActive !== false && !c.isBanned);
+  const bannedClients = clients.filter(c => Boolean(c.isBanned));
   const now = Date.now();
   const subscribedClients = clients.filter(c => {
+    if (c.isBanned) return false;
     if (!c.subscription?.expiresAt) return false;
     return new Date(c.subscription.expiresAt).getTime() > now;
   });
@@ -540,6 +832,7 @@ export function getStats() {
     totalClients: clients.length,
     activeClients: activeClients.length,
     subscribedClients: subscribedClients.length,
+    bannedClients: bannedClients.length,
     inactiveClients: clients.length - activeClients.length,
     totalVideosSent: stats.videosSent || 0,
     broadcastsCount: stats.broadcastsSent || 0,

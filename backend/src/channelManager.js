@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { recordVideoSent, recordBroadcast, deactivateClient, getClientSeenVideos } from './storage.js';
+import { recordVideoSent, recordBroadcast, deactivateClient, getClientSeenVideos, shouldProtectContentForUser } from './storage.js';
 import { getTelegrafVideoSource } from './videoManager.js';
 import { Markup } from 'telegraf';
 
@@ -146,6 +146,9 @@ export async function sendRandomVideoToClient(bot, chatId, options = {}) {
     await bot.telegram.sendChatAction(chatId, 'upload_video').catch(() => {});
 
     const seenIds = options.seenIds || getClientSeenVideos(chatId);
+    const protectContent = options.protectContent !== undefined
+      ? Boolean(options.protectContent)
+      : shouldProtectContentForUser(chatId);
     const nextButton = Markup.inlineKeyboard([
       [Markup.button.callback('🎲 Next Random Video', 'action_random_video')]
     ]);
@@ -161,6 +164,7 @@ export async function sendRandomVideoToClient(bot, chatId, options = {}) {
             caption: options.customCaption || selectedVideo.caption || '🎬 <b>Random Video</b>',
             parse_mode: 'HTML',
             supports_streaming: true,
+            protect_content: protectContent,
             reply_markup: nextButton.reply_markup,
             ...options.extra
           });
@@ -170,6 +174,7 @@ export async function sendRandomVideoToClient(bot, chatId, options = {}) {
             success: true,
             video: selectedVideo,
             messageId: sentMessage.message_id,
+            protectContent,
             totalAvailable: videos.length
           };
         } catch (sendErr) {
@@ -185,6 +190,7 @@ export async function sendRandomVideoToClient(bot, chatId, options = {}) {
       caption: '🎬 <b>TellMan Video Player</b>\n<i>(To add videos from your channel, upload or forward video files directly to this chat!)</i>',
       parse_mode: 'HTML',
       supports_streaming: true,
+      protect_content: protectContent,
       reply_markup: nextButton.reply_markup
     });
 
@@ -192,6 +198,7 @@ export async function sendRandomVideoToClient(bot, chatId, options = {}) {
     return {
       success: true,
       messageId: fallbackMsg.message_id,
+      protectContent,
       isFallback: true,
       totalAvailable: 0
     };

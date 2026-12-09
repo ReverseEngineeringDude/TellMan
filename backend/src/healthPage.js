@@ -10,6 +10,8 @@ export function renderHealthPage(data) {
     database = {},
     channels = {},
     stats = {},
+    revenue = {},
+    settings = {},
     channelVideosCount = 0,
     serverEnv = {}
   } = data;
@@ -414,8 +416,36 @@ export function renderHealthPage(data) {
             <span class="info-val" style="color: #10b981;">${stats.subscribedClients !== undefined ? stats.subscribedClients : (stats.activeClients || 0)}</span>
           </div>
           <div class="info-item">
+            <span class="info-key">Blocked Users</span>
+            <span class="info-val" style="color: ${stats.bannedClients ? '#f87171' : '#94a3b8'};">${stats.bannedClients || 0}</span>
+          </div>
+          <div class="info-item">
             <span class="info-key">Broadcasts Sent</span>
             <span class="info-val">${stats.broadcastsCount || 0}</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Revenue & Protection Card -->
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">💰 Revenue &amp; Protection</span>
+          <span class="card-tag tag-green">STARS XTR</span>
+        </div>
+        <div class="metric-value">${revenue.totalStars || 0} ⭐</div>
+        <div class="metric-label">All-time Stars earned (Today: ${revenue.todayStars || 0} ⭐ | Conv: ${revenue.conversionRate || 0}%)</div>
+        <div class="info-list">
+          <div class="info-item">
+            <span class="info-key">Content Lock (Free)</span>
+            <span class="info-val">${settings.protectFreeVideos !== false ? '🔒 Locked (VIP Can Save)' : '🔓 Unlocked'}</span>
+          </div>
+          <div class="info-item">
+            <span class="info-key">Rate Limit Cooldown</span>
+            <span class="info-val">${settings.rateLimitSeconds ?? 3}s per user</span>
+          </div>
+          <div class="info-item">
+            <span class="info-key">Auto Expiry Alerts</span>
+            <span class="info-val">${settings.expiryRemindersEnabled !== false ? '🟢 Enabled' : '⚪ Disabled'}</span>
           </div>
         </div>
       </div>
@@ -468,6 +498,10 @@ export function renderHealthPage(data) {
           <div class="info-item">
             <span class="info-key">Channels API</span>
             <span class="info-val"><a href="/api/channels" style="color: #38bdf8;">/api/channels</a></span>
+          </div>
+          <div class="info-item">
+            <span class="info-key">Revenue JSON</span>
+            <span class="info-val"><a href="/api/revenue" style="color: #38bdf8;">/api/revenue</a></span>
           </div>
         </div>
       </div>

@@ -4,7 +4,9 @@ import {
   getClients,
   getStats,
   activateSubscription,
-  getSubscriptionStatus
+  getSubscriptionStatus,
+  getRevenueAnalytics,
+  getBotSettings
 } from './storage.js';
 import { sendVideoToClient, broadcastVideo, getVideoConfig, setVideoConfig } from './videoManager.js';
 import {
@@ -18,6 +20,7 @@ import {
 import { isFirestoreEnabled, getFirestoreStatus } from './firebase.js';
 import { renderHealthPage } from './healthPage.js';
 import { getChannels, getChannel, setChannelStatus } from './channelRegistry.js';
+import { broadcastMessageToAll } from './broadcastManager.js';
 
 export function createServer(bot) {
   const app = express();
@@ -54,6 +57,8 @@ export function createServer(bot) {
         list: allChannels
       },
       stats: getStats(),
+      revenue: getRevenueAnalytics(),
+      settings: getBotSettings(),
       serverEnv: {
         port: process.env.PORT || 3001,
         nodeVersion: process.version,
@@ -92,8 +97,15 @@ export function createServer(bot) {
   app.get('/api/stats', (req, res) => {
     res.json({
       ...getStats(),
-      channelVideosCount: getChannelVideoCount()
+      channelVideosCount: getChannelVideoCount(),
+      revenue: getRevenueAnalytics(),
+      settings: getBotSettings()
     });
+  });
+
+  // Get revenue & payment analytics
+  app.get('/api/revenue', (req, res) => {
+    res.json(getRevenueAnalytics());
   });
 
   // Get registered clients
@@ -182,6 +194,25 @@ export function createServer(bot) {
       } else {
         return res.status(500).json({ success: false, error: result.error });
       }
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // Broadcast custom announcement message to active clients (supports segment: 'all' | 'free' | 'vip')
+  app.post('/api/broadcast-message', async (req, res) => {
+    const { message, parseMode = 'HTML', includeAdmin = false, segment = 'all' } = req.body;
+    if (!message || !String(message).trim()) {
+      return res.status(400).json({ error: 'Missing required field: message' });
+    }
+
+    try {
+      const summary = await broadcastMessageToAll(
+        bot,
+        { text: String(message) },
+        { parseMode, includeAdmin: Boolean(includeAdmin), segment }
+      );
+      return res.json({ success: true, broadcastSummary: summary });
     } catch (err) {
       return res.status(500).json({ success: false, error: err.message });
     }

@@ -4,11 +4,18 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { createBot } from './bot.js';
 import { createServer } from './server.js';
-import { getStats, loadClientsFromFirestore, loadStatsFromFirestore } from './storage.js';
+import {
+  getStats,
+  loadClientsFromFirestore,
+  loadStatsFromFirestore,
+  loadPaymentsFromFirestore,
+  loadSettingsFromFirestore
+} from './storage.js';
 import { getVideoConfig } from './videoManager.js';
 import { getChannelVideoCount } from './channelManager.js';
 import { isFirestoreEnabled, getFirestoreStatus } from './firebase.js';
 import { loadChannelsFromFirestore, getChannels } from './channelRegistry.js';
+import { startExpiryReminderScheduler } from './expiryScheduler.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -49,6 +56,8 @@ async function main() {
   console.log('🔄 Restoring persistent data from Cloud Database...');
   await loadClientsFromFirestore();
   await loadStatsFromFirestore();
+  await loadPaymentsFromFirestore();
+  await loadSettingsFromFirestore();
   await loadChannelsFromFirestore();
 
   // 2. Initialize bot & API server
@@ -125,9 +134,14 @@ async function main() {
     console.log(`ℹ️ HTTP API Server remains online at http://localhost:${PORT}`);
   }
 
+  const expiryScheduler = botInfo ? startExpiryReminderScheduler(bot) : null;
+
   // Graceful shutdown
   const stopHandler = (signal) => {
     console.log(`\n🛑 Received ${signal}. Shutting down gracefully...`);
+    try {
+      expiryScheduler?.stop();
+    } catch {}
     try {
       bot.stop(signal);
     } catch {}

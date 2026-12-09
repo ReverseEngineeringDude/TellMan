@@ -20,6 +20,8 @@ credentials.json
 data/index_checkpoint.json
 data/clients.json
 data/stats.json
+data/payments.json
+data/settings.json
 
 # Operating System files
 .DS_Store
