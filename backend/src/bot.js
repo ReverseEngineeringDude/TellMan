@@ -447,13 +447,14 @@ Upgrade now to keep watching immediately without waiting.
       });
     }
 
-    if (access.reason === 'free_trial') {
-      incrementFreeVideoUsed(ctx.chat.id);
-    }
-
     const res = await sendRandomVideoToClient(bot, ctx.chat.id);
     if (!res.success) {
       await ctx.reply(`Could not retrieve video: ${res.error}`);
+      return;
+    }
+
+    if (access.reason === 'free_trial') {
+      await incrementFreeVideoUsed(ctx.chat.id);
     }
   };
 
@@ -491,13 +492,14 @@ Upgrade now to keep watching immediately without waiting.
       );
     }
 
+    const freeLimit = parseInt(process.env.FREE_VIDEOS_LIMIT ?? '1', 10);
     const planMsg = `
 <b>TellMan Premium Pass (24 Hours)</b>
 
 Upgrade for full, unrestricted access to the entire video catalog.
 
 <b>Free vs. Premium:</b>
-• <b>Daily Videos:</b> Free (1 per 24h) | <b>Premium: Unlimited</b>
+• <b>Daily Videos:</b> Free (${freeLimit} per 24h) | <b>Premium: Unlimited</b>
 • <b>Save &amp; Forward:</b> Free (Locked) | <b>Premium: Unlocked</b>
 • <b>Wait Time:</b> Free (24h reset) | <b>Premium: Instant Access</b>
 
@@ -829,9 +831,9 @@ ${escapeHtml(userMessageText || '(Media attached)')}
       return ctx.reply(adminStatsMsg, { parse_mode: 'HTML', ...adminKeyboard });
     }
 
-    const client = getClient(ctx.chat.id);
-    const subStatus = await getSubscriptionStatusAsync(ctx.chat.id);
     const access = await canUserAccessVideoAsync(ctx.chat.id);
+    const client = getClient(ctx.chat.id);
+    const subStatus = access.status || getSubscriptionStatus(ctx.chat.id);
     const starsPrice = parseInt(process.env.STARS_1DAY_PRICE || '50', 10);
 
     let subText;
@@ -840,7 +842,7 @@ ${escapeHtml(userMessageText || '(Media attached)')}
         ? 'Active (Admin)'
         : `Premium Active (Expires in ${subStatus.remainingHours}h — saving unlocked)`;
     } else if (access.allowed && access.reason === 'free_trial') {
-      subText = `Free Plan (${access.remainingFree} free preview available)`;
+      subText = `Free Plan (${access.remainingFree} free video(s) remaining)`;
     } else {
       const waitText = access.remainingWaitMs > 0 ? formatWaitTime(access.remainingWaitMs) : '24h';
       subText = `Free Limit Reached (Refreshes in ${waitText})`;

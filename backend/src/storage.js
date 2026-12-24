@@ -84,6 +84,56 @@ function pickLaterDate(a, b) {
   return new Date(a).getTime() >= new Date(b).getTime() ? a : b;
 }
 
+/**
+ * Atomically merge free-trial cycle fields so a 24h reset or newer cycle
+ * is NEVER overwritten by stale `freeVideosUsed` or an older `freeTrialWindowStart` from Firestore.
+ */
+function mergeFreeTrialState(remote = {}, local = {}) {
+  const remoteUpdatedMs = remote.freeTrialUpdatedAt ? new Date(remote.freeTrialUpdatedAt).getTime() : 0;
+  const localUpdatedMs = local.freeTrialUpdatedAt ? new Date(local.freeTrialUpdatedAt).getTime() : 0;
+
+  if (remoteUpdatedMs || localUpdatedMs) {
+    if (localUpdatedMs > remoteUpdatedMs) {
+      return {
+        freeVideosUsed: local.freeVideosUsed || 0,
+        freeTrialWindowStart: local.freeTrialWindowStart || null,
+        freeTrialUpdatedAt: local.freeTrialUpdatedAt
+      };
+    }
+    if (remoteUpdatedMs > localUpdatedMs) {
+      return {
+        freeVideosUsed: remote.freeVideosUsed || 0,
+        freeTrialWindowStart: remote.freeTrialWindowStart || null,
+        freeTrialUpdatedAt: remote.freeTrialUpdatedAt
+      };
+    }
+  }
+
+  const remoteStartMs = remote.freeTrialWindowStart ? new Date(remote.freeTrialWindowStart).getTime() : 0;
+  const localStartMs = local.freeTrialWindowStart ? new Date(local.freeTrialWindowStart).getTime() : 0;
+
+  if (localStartMs > remoteStartMs) {
+    return {
+      freeVideosUsed: local.freeVideosUsed || 0,
+      freeTrialWindowStart: local.freeTrialWindowStart || null,
+      freeTrialUpdatedAt: local.freeTrialUpdatedAt || null
+    };
+  }
+  if (remoteStartMs > localStartMs) {
+    return {
+      freeVideosUsed: remote.freeVideosUsed || 0,
+      freeTrialWindowStart: remote.freeTrialWindowStart || null,
+      freeTrialUpdatedAt: remote.freeTrialUpdatedAt || null
+    };
+  }
+
+  return {
+    freeVideosUsed: Math.max(remote.freeVideosUsed || 0, local.freeVideosUsed || 0),
+    freeTrialWindowStart: remote.freeTrialWindowStart || local.freeTrialWindowStart || null,
+    freeTrialUpdatedAt: pickLaterDate(remote.freeTrialUpdatedAt, local.freeTrialUpdatedAt)
+  };
+}
+
 function syncStatsToFirestore(stats) {
   if (!isFirestoreEnabled()) return;
   const db = getFirestoreDb();
@@ -155,6 +205,7 @@ export async function loadClientsFromFirestore() {
       const remote = doc.data();
       const local = localClients[doc.id] || {};
 
+      const freeTrial = mergeFreeTrialState(remote, local);
       localClients[doc.id] = {
         ...local,
         ...remote,
@@ -172,10 +223,11 @@ export async function loadClientsFromFirestore() {
         },
         firstSeen: pickEarlierDate(remote.firstSeen, local.firstSeen),
         lastSeen: pickLaterDate(remote.lastSeen, local.lastSeen),
-        freeTrialWindowStart: pickEarlierDate(remote.freeTrialWindowStart, local.freeTrialWindowStart),
+        freeTrialWindowStart: freeTrial.freeTrialWindowStart,
+        freeTrialUpdatedAt: freeTrial.freeTrialUpdatedAt,
+        freeVideosUsed: freeTrial.freeVideosUsed,
         subscription: pickBestSubscription(remote.subscription, local.subscription),
         videosReceived: Math.max(remote.videosReceived || 0, local.videosReceived || 0),
-        freeVideosUsed: Math.max(remote.freeVideosUsed || 0, local.freeVideosUsed || 0),
         seenVideos: Array.from(new Set([...(remote.seenVideos || []), ...(local.seenVideos || [])]))
       };
     });
@@ -328,11 +380,26 @@ export function registerClient(user) {
     videosReceived: existing?.videosReceived || 0,
     seenVideos: existing?.seenVideos || [],
     subscription: existing?.subscription || null,
-    freeVideosUsed: existing?.freeVideosUsed || 0
+    freeVideosUsed: existing?.freeVideosUsed || 0,
+    freeTrialWindowStart: existing?.freeTrialWindowStart || null,
+    freeTrialUpdatedAt: existing?.freeTrialUpdatedAt || null
   };
 
   writeJsonFile(CLIENTS_FILE, clients);
-  syncClientToFirestore(clients[idStr]);
+  if (isNewClient) {
+    syncClientToFirestore(clients[idStr]);
+  } else {
+    // Only sync profile/heartbeat fields for existing users so we never race-overwrite free-trial reset or video counters
+    syncClientToFirestore({
+      id: clients[idStr].id,
+      firstName: clients[idStr].firstName,
+      lastName: clients[idStr].lastName,
+      username: clients[idStr].username,
+      isActive: true,
+      firstSeen: clients[idStr].firstSeen,
+      lastSeen: clients[idStr].lastSeen
+    });
+  }
 
   if (isNewClient) {
     const stats = readJsonFile(STATS_FILE, { videosSent: 0, broadcastsSent: 0 });
@@ -412,7 +479,12 @@ export function deactivateClient(chatId, reason = 'bot_blocked') {
     clients[idStr].deactivatedReason = reason;
     clients[idStr].deactivatedAt = new Date().toISOString();
     writeJsonFile(CLIENTS_FILE, clients);
-    syncClientToFirestore(clients[idStr]);
+    syncClientToFirestore({
+      id: clients[idStr].id,
+      isActive: false,
+      deactivatedReason: clients[idStr].deactivatedReason,
+      deactivatedAt: clients[idStr].deactivatedAt
+    });
   }
 }
 
@@ -454,7 +526,12 @@ export function recordVideoSent(chatId, videoId = null) {
       }
     }
     writeJsonFile(CLIENTS_FILE, clients);
-    syncClientToFirestore(clients[idStr]);
+    syncClientToFirestore({
+      id: clients[idStr].id,
+      videosReceived: clients[idStr].videosReceived,
+      lastVideoAt: clients[idStr].lastVideoAt,
+      seenVideos: clients[idStr].seenVideos
+    });
   }
 
   const stats = readJsonFile(STATS_FILE, { videosSent: 0, broadcastsSent: 0 });
@@ -607,14 +684,16 @@ export async function getSubscriptionStatusAsync(chatId) {
         const clients = readJsonFile(CLIENTS_FILE, {});
         const local = clients[String(chatId)] || {};
 
+        const freeTrial = mergeFreeTrialState(data, local);
         clients[String(chatId)] = {
           ...local,
           ...data,
           isBanned: data.isBanned !== undefined ? Boolean(data.isBanned) : Boolean(local.isBanned),
-          freeTrialWindowStart: pickEarlierDate(data.freeTrialWindowStart, local.freeTrialWindowStart),
+          freeTrialWindowStart: freeTrial.freeTrialWindowStart,
+          freeTrialUpdatedAt: freeTrial.freeTrialUpdatedAt,
+          freeVideosUsed: freeTrial.freeVideosUsed,
           subscription: pickBestSubscription(data.subscription, local.subscription),
           videosReceived: Math.max(data.videosReceived || 0, local.videosReceived || 0),
-          freeVideosUsed: Math.max(data.freeVideosUsed || 0, local.freeVideosUsed || 0),
           seenVideos: Array.from(new Set([...(data.seenVideos || []), ...(local.seenVideos || [])]))
         };
         writeJsonFile(CLIENTS_FILE, clients);
@@ -674,14 +753,21 @@ function evaluateFreeTrialAccess(chatId, status, nowMs = Date.now()) {
   const resetAtMs = startMs + TWENTY_FOUR_HOURS_MS;
 
   if (nowMs >= resetAtMs) {
-    // 24 hours elapsed: refresh free limit
+    // 24 hours elapsed: refresh free limit atomically with updated timestamp
+    let syncPromise = null;
     if (client) {
       client.freeVideosUsed = 0;
       client.freeTrialWindowStart = null;
+      client.freeTrialUpdatedAt = new Date(nowMs).toISOString();
       writeJsonFile(CLIENTS_FILE, clients);
-      syncClientToFirestore(client);
+      syncPromise = syncClientToFirestore({
+        id: client.id,
+        freeVideosUsed: 0,
+        freeTrialWindowStart: null,
+        freeTrialUpdatedAt: client.freeTrialUpdatedAt
+      });
     }
-    return { allowed: true, reason: 'free_trial', remainingFree: freeLimit, refreshed: true, status };
+    return { allowed: true, reason: 'free_trial', remainingFree: freeLimit, refreshed: true, syncPromise, status };
   }
 
   return {
@@ -706,7 +792,12 @@ export async function canUserAccessVideoAsync(chatId, nowMs = Date.now()) {
     return { allowed: true, reason: 'subscribed', status };
   }
 
-  return evaluateFreeTrialAccess(chatId, status, nowMs);
+  const result = evaluateFreeTrialAccess(chatId, status, nowMs);
+  if (result.syncPromise) {
+    await result.syncPromise;
+    delete result.syncPromise;
+  }
+  return result;
 }
 
 /**
@@ -722,7 +813,9 @@ export function canUserAccessVideo(chatId, nowMs = Date.now()) {
     return { allowed: true, reason: 'subscribed', status };
   }
 
-  return evaluateFreeTrialAccess(chatId, status, nowMs);
+  const result = evaluateFreeTrialAccess(chatId, status, nowMs);
+  delete result.syncPromise;
+  return result;
 }
 
 /**
@@ -749,9 +842,16 @@ export function incrementFreeVideoUsed(chatId, nowMs = Date.now()) {
       clients[idStr].freeTrialWindowStart = new Date(nowMs).toISOString();
     }
     clients[idStr].freeVideosUsed = (clients[idStr].freeVideosUsed || 0) + 1;
+    clients[idStr].freeTrialUpdatedAt = new Date(nowMs).toISOString();
     writeJsonFile(CLIENTS_FILE, clients);
-    syncClientToFirestore(clients[idStr]);
+    return syncClientToFirestore({
+      id: clients[idStr].id,
+      freeVideosUsed: clients[idStr].freeVideosUsed,
+      freeTrialWindowStart: clients[idStr].freeTrialWindowStart,
+      freeTrialUpdatedAt: clients[idStr].freeTrialUpdatedAt
+    });
   }
+  return Promise.resolve(false);
 }
 
 /**

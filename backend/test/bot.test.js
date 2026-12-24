@@ -257,9 +257,9 @@ const mockBot = {
     sendMessage: async (chatId, text) => {
       if (String(chatId) === '99887766') {
         deliveredTo.push({ chatId, text });
-        return { message_id: 1 };
       }
-      throw new Error('Forbidden: bot was blocked by the user');
+      // Never throw blocked errors for real production client IDs in Firestore
+      return { message_id: 1 };
     },
     copyMessage: async (chatId) => ({ message_id: 2 })
   }
@@ -402,12 +402,69 @@ const vipCap = buildVideoCaptionForUser(99887766, 'Sample Title');
 assert.strictEqual(vipCap, 'Sample Title', 'VIP user video caption should remain clean without save restriction notice');
 console.log('✅ Test 22 Passed: Video caption shows save/forward Premium prompt for free users only');
 
+// Test 23: Legacy Firestore free-trial 24h reset & no resurrection on merge
+const prevFreeLimit = process.env.FREE_VIDEOS_LIMIT;
+process.env.FREE_VIDEOS_LIMIT = '5';
+const twoDaysAgoIso = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+const threeDaysAgoIso = new Date(Date.now() - 72 * 60 * 60 * 1000).toISOString();
+const legacyClients = JSON.parse(fs.readFileSync(clientsJsonPath, 'utf8'));
+legacyClients['33221100'] = {
+  id: 33221100,
+  firstName: 'LegacyFree',
+  lastName: '',
+  username: '@legacyfree',
+  isActive: true,
+  isBanned: false,
+  firstSeen: threeDaysAgoIso,
+  lastSeen: twoDaysAgoIso,
+  lastVideoAt: twoDaysAgoIso,
+  videosReceived: 5,
+  seenVideos: [],
+  subscription: null,
+  freeVideosUsed: 5
+};
+fs.writeFileSync(clientsJsonPath, JSON.stringify(legacyClients, null, 2));
+if (isFirestoreEnabled()) {
+  const db = getFirestoreDb();
+  await db.collection('clients').doc('33221100').set(legacyClients['33221100']);
+}
+
+const after24hLegacy = await canUserAccessVideoAsync(33221100);
+assert.strictEqual(after24hLegacy.allowed, true, 'Legacy free user must be unlocked after 24h');
+assert.strictEqual(after24hLegacy.reason, 'free_trial');
+assert.strictEqual(after24hLegacy.remainingFree, 5, 'Legacy free user should get full refreshed limit');
+
+await incrementFreeVideoUsed(33221100);
+assert.strictEqual(getClient(33221100).freeVideosUsed, 1, 'New cycle should start at 1 used');
+
+// Simulate stale remote Firestore snapshot still holding old freeVideosUsed: 5 with no freeTrialUpdatedAt
+if (isFirestoreEnabled()) {
+  const db = getFirestoreDb();
+  await db.collection('clients').doc('33221100').set({
+    id: 33221100,
+    firstName: 'LegacyFree',
+    freeVideosUsed: 5,
+    lastVideoAt: twoDaysAgoIso,
+    firstSeen: threeDaysAgoIso
+  });
+  await loadClientsFromFirestore();
+  assert.strictEqual(getClient(33221100).freeVideosUsed, 1, 'Stale remote freeVideosUsed: 5 must NOT resurrect over newer reset cycle');
+}
+const stillAllowed = await canUserAccessVideoAsync(33221100);
+assert.strictEqual(stillAllowed.allowed, true, 'User must still be allowed during refreshed cycle');
+assert.strictEqual(stillAllowed.remainingFree, 4, 'Remaining free count must reflect new cycle (4 left)');
+
+if (prevFreeLimit === undefined) delete process.env.FREE_VIDEOS_LIMIT;
+else process.env.FREE_VIDEOS_LIMIT = prevFreeLimit;
+console.log('✅ Test 23 Passed: Legacy 24h reset works and stale Firestore counts never resurrect');
+
 // Clean up temporary test artifacts (wait for async writes before deleting)
 await new Promise(r => setTimeout(r, 800));
 if (isFirestoreEnabled()) {
   const db = getFirestoreDb();
   await db.collection('clients').doc('55443322').delete().catch(() => {});
   await db.collection('clients').doc('44332211').delete().catch(() => {});
+  await db.collection('clients').doc('33221100').delete().catch(() => {});
   await db.collection('payments').doc('test_expiry_soon_charge').delete().catch(() => {});
 }
 fs.writeFileSync(clientsJsonPath, savedClientsRaw, 'utf8');
