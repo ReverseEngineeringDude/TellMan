@@ -1,11 +1,18 @@
-import { getClients, deactivateClient, recordBroadcast, loadClientsFromFirestore } from './storage.js';
+import {
+  getClients,
+  deactivateClient,
+  recordBroadcast,
+  loadClientsFromFirestore,
+  getAdminChatId
+} from './storage.js';
+import { getConnectedChannelsAndGroups } from './channelRegistry.js';
 
 /**
  * Filter active non-banned clients by audience segment: 'all' | 'free' | 'vip'
  */
 export function filterRecipientsBySegment(segment = 'all', includeAdmin = false) {
   const clients = getClients(true);
-  const adminId = process.env.ADMIN_CHAT_ID ? String(process.env.ADMIN_CHAT_ID) : null;
+  const adminId = getAdminChatId();
   const now = Date.now();
 
   return clients.filter(c => {
@@ -20,25 +27,61 @@ export function filterRecipientsBySegment(segment = 'all', includeAdmin = false)
 }
 
 /**
- * Broadcast a custom announcement (text or copied Telegram message with media) to segmented active clients.
- * Handles 429 flood-control retries and marks blocked/unreachable users inactive.
+ * Build target list for any segment:
+ * 'all' | 'free' | 'vip' | 'channels' | 'everywhere'
+ * Also supports targeting a specific chat via options.targetChatId.
+ */
+export function resolveBroadcastTargets(segment = 'all', options = {}) {
+  if (options.targetChatId) {
+    return [{ id: options.targetChatId, targetType: 'channel' }];
+  }
+
+  const users = filterRecipientsBySegment(segment === 'everywhere' ? 'all' : segment, Boolean(options.includeAdmin))
+    .map(u => ({ id: u.id, targetType: 'user' }));
+
+  const channels = getConnectedChannelsAndGroups()
+    .map(ch => ({ id: ch.id, targetType: 'channel' }));
+
+  if (segment === 'channels') return channels;
+  if (segment === 'everywhere') {
+    const seen = new Set();
+    const combined = [];
+    for (const item of [...channels, ...users]) {
+      const key = String(item.id);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      combined.push(item);
+    }
+    return combined;
+  }
+
+  return users;
+}
+
+/**
+ * Broadcast ANY Telegram message (text, photo, video, document, audio, voice, animation/GIF, sticker)
+ * with original or custom caption to users, connected channels/groups, or everywhere.
  */
 export async function broadcastMessageToAll(bot, payload, options = {}) {
   const {
     text = null,
     fromChatId = null,
     messageId = null,
-    caption = null,
+    caption = undefined,
+    captionEntities = undefined,
+    parseMode = 'HTML',
     delayMs = 45,
     onProgress = null
   } = payload || {};
 
-  const segment = ['all', 'free', 'vip'].includes(options.segment) ? options.segment : 'all';
+  const validSegments = ['all', 'free', 'vip', 'channels', 'everywhere'];
+  const segment = validSegments.includes(options.segment) ? options.segment : 'all';
 
-  // Ensure cloud clients are synced before compiling recipient list
-  await loadClientsFromFirestore();
+  if (segment !== 'channels' && !options.targetChatId) {
+    await loadClientsFromFirestore();
+  }
 
-  const recipients = filterRecipientsBySegment(segment, Boolean(options.includeAdmin));
+  const recipients = resolveBroadcastTargets(segment, options);
 
   const summary = {
     segment,
@@ -46,12 +89,14 @@ export async function broadcastMessageToAll(bot, payload, options = {}) {
     sent: 0,
     failed: 0,
     blocked: 0,
+    channelsSent: 0,
+    usersSent: 0,
     errors: []
   };
 
   for (let i = 0; i < recipients.length; i++) {
-    const client = recipients[i];
-    const chatId = client.id;
+    const target = recipients[i];
+    const chatId = target.id;
 
     let delivered = false;
     let attempt = 0;
@@ -59,12 +104,17 @@ export async function broadcastMessageToAll(bot, payload, options = {}) {
       attempt++;
       try {
         if (fromChatId && messageId) {
-          await bot.telegram.copyMessage(chatId, fromChatId, messageId, {
-            ...(caption !== null && caption !== undefined ? { caption } : {})
-          });
+          const copyOpts = {};
+          if (caption !== undefined && caption !== null) {
+            copyOpts.caption = caption;
+            copyOpts.parse_mode = options.parseMode || parseMode;
+          } else if (captionEntities) {
+            copyOpts.caption_entities = captionEntities;
+          }
+          await bot.telegram.copyMessage(chatId, fromChatId, messageId, copyOpts);
         } else if (text) {
           await bot.telegram.sendMessage(chatId, text, {
-            parse_mode: options.parseMode || 'HTML',
+            parse_mode: options.parseMode || parseMode,
             disable_web_page_preview: false
           });
         } else {
@@ -72,6 +122,8 @@ export async function broadcastMessageToAll(bot, payload, options = {}) {
         }
         delivered = true;
         summary.sent++;
+        if (target.targetType === 'channel') summary.channelsSent++;
+        else summary.usersSent++;
       } catch (err) {
         const retryAfter = err?.response?.parameters?.retry_after;
         if (retryAfter && attempt < 2) {
@@ -81,10 +133,11 @@ export async function broadcastMessageToAll(bot, payload, options = {}) {
 
         const msg = err.message || String(err);
         if (
-          msg.includes('bot was blocked') ||
-          msg.includes('chat not found') ||
-          msg.includes('user is deactivated') ||
-          msg.includes('Forbidden')
+          target.targetType === 'user' &&
+          (msg.includes('bot was blocked') ||
+            msg.includes('chat not found') ||
+            msg.includes('user is deactivated') ||
+            msg.includes('Forbidden'))
         ) {
           deactivateClient(chatId, 'blocked_or_not_found');
           summary.blocked++;

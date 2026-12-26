@@ -332,11 +332,11 @@ export function renderHealthPage(data) {
           </div>
           <div class="info-item">
             <span class="info-key">Stars 1-Day Price</span>
-            <span class="info-val">${process.env.STARS_1DAY_PRICE || '50'} XTR</span>
+            <span class="info-val">${settings.stars1DayPrice ?? 50} XTR</span>
           </div>
           <div class="info-item">
             <span class="info-key">Free Trial Limit</span>
-            <span class="info-val">${process.env.FREE_VIDEOS_LIMIT || '1'} video</span>
+            <span class="info-val">${settings.freeVideosLimit ?? 1} video(s)/24h</span>
           </div>
         </div>
       </div>

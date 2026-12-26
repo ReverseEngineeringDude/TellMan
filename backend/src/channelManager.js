@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { recordVideoSent, recordBroadcast, deactivateClient, getClientSeenVideos, shouldProtectContentForUser, getSubscriptionStatus } from './storage.js';
+import { recordVideoSent, recordBroadcast, deactivateClient, getClientSeenVideos, shouldProtectContentForUser, getSubscriptionStatus, getStarsPrice } from './storage.js';
 import { getTelegrafVideoSource } from './videoManager.js';
 import { Markup } from 'telegraf';
 
@@ -172,7 +172,7 @@ export async function sendRandomVideoToClient(bot, chatId, options = {}) {
     const seenIds = options.seenIds || getClientSeenVideos(chatId);
     const sub = getSubscriptionStatus(chatId);
     const isPremium = Boolean(sub.isSubscribed || sub.isAdmin);
-    const starsPrice = parseInt(process.env.STARS_1DAY_PRICE || '50', 10);
+    const starsPrice = getStarsPrice();
     const protectContent = options.protectContent !== undefined
       ? Boolean(options.protectContent)
       : shouldProtectContentForUser(chatId);

@@ -12,11 +12,46 @@ const STATS_FILE = path.join(DATA_DIR, 'stats.json');
 const PAYMENTS_FILE = path.join(DATA_DIR, 'payments.json');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 
-const DEFAULT_SETTINGS = {
-  protectFreeVideos: process.env.PROTECT_FREE_VIDEOS !== 'false',
-  rateLimitSeconds: parseInt(process.env.RATE_LIMIT_SECONDS || '3', 10),
-  expiryRemindersEnabled: process.env.EXPIRY_REMINDERS_ENABLED !== 'false'
-};
+function getEnvFallbackSettings() {
+  const rawFree = process.env.FREE_VIDEOS_LIMIT;
+  const parsedFree = rawFree !== undefined && rawFree !== '' ? parseInt(rawFree, 10) : 1;
+  const rawPrice = process.env.STARS_1DAY_PRICE;
+  const parsedPrice = rawPrice !== undefined && rawPrice !== '' ? parseInt(rawPrice, 10) : 50;
+  const rawRate = process.env.RATE_LIMIT_SECONDS;
+  const parsedRate = rawRate !== undefined && rawRate !== '' ? parseInt(rawRate, 10) : 3;
+
+  return {
+    adminChatId: process.env.ADMIN_CHAT_ID ? String(process.env.ADMIN_CHAT_ID).trim() : '',
+    channelId: (process.env.CHANNEL_ID || process.env.TELEGRAM_CHANNEL || '').trim(),
+    autoSendOnStart: process.env.AUTO_SEND_ON_START === 'true',
+    stars1DayPrice: Number.isNaN(parsedPrice) ? 50 : parsedPrice,
+    freeVideosLimit: Number.isNaN(parsedFree) ? 1 : parsedFree,
+    protectFreeVideos: process.env.PROTECT_FREE_VIDEOS !== 'false',
+    rateLimitSeconds: Number.isNaN(parsedRate) ? 3 : parsedRate,
+    expiryRemindersEnabled: process.env.EXPIRY_REMINDERS_ENABLED !== 'false'
+  };
+}
+
+function normalizeSettings(raw = {}) {
+  const base = getEnvFallbackSettings();
+  const merged = { ...base, ...raw };
+
+  const freeNum = parseInt(merged.freeVideosLimit, 10);
+  const priceNum = parseInt(merged.stars1DayPrice, 10);
+  const rateNum = parseInt(merged.rateLimitSeconds, 10);
+
+  return {
+    ...merged,
+    adminChatId: merged.adminChatId !== undefined && merged.adminChatId !== null ? String(merged.adminChatId).trim() : '',
+    channelId: merged.channelId !== undefined && merged.channelId !== null ? String(merged.channelId).trim() : '',
+    autoSendOnStart: merged.autoSendOnStart === true || merged.autoSendOnStart === 'true',
+    stars1DayPrice: Number.isNaN(priceNum) ? 50 : Math.max(1, priceNum),
+    freeVideosLimit: Number.isNaN(freeNum) ? 1 : Math.max(0, freeNum),
+    protectFreeVideos: !(merged.protectFreeVideos === false || merged.protectFreeVideos === 'false'),
+    rateLimitSeconds: Number.isNaN(rateNum) ? 3 : Math.max(0, rateNum),
+    expiryRemindersEnabled: !(merged.expiryRemindersEnabled === false || merged.expiryRemindersEnabled === 'false')
+  };
+}
 
 // Ensure data directory exists
 if (!fs.existsSync(DATA_DIR)) {
@@ -37,7 +72,7 @@ if (!fs.existsSync(PAYMENTS_FILE)) {
 }
 
 if (!fs.existsSync(SETTINGS_FILE)) {
-  fs.writeFileSync(SETTINGS_FILE, JSON.stringify(DEFAULT_SETTINGS, null, 2));
+  fs.writeFileSync(SETTINGS_FILE, JSON.stringify(getEnvFallbackSettings(), null, 2));
 }
 
 function readJsonFile(filePath, defaultValue) {
@@ -305,7 +340,9 @@ export async function loadPaymentsFromFirestore() {
 }
 
 /**
- * Initial load of bot runtime settings from Firestore on startup
+ * Initial load of bot runtime settings from Firestore on startup.
+ * Automatically backfills any missing `.env` config keys into Firestore `settings/bot`
+ * so editing in Firebase Console later works with zero restarts.
  */
 export async function loadSettingsFromFirestore() {
   if (!isFirestoreEnabled()) return;
@@ -313,34 +350,72 @@ export async function loadSettingsFromFirestore() {
   if (!db) return;
 
   try {
-    const doc = await db.collection('settings').doc('bot').get();
-    const local = readJsonFile(SETTINGS_FILE, DEFAULT_SETTINGS);
-    if (doc.exists) {
-      const merged = { ...DEFAULT_SETTINGS, ...local, ...doc.data() };
-      writeJsonFile(SETTINGS_FILE, merged);
-      console.log(`✅ [Firestore] Synced bot settings from Cloud Firestore (protectFreeVideos: ${merged.protectFreeVideos}).`);
+    const docRef = db.collection('settings').doc('bot');
+    const doc = await docRef.get();
+    const envDefaults = getEnvFallbackSettings();
+    const local = readJsonFile(SETTINGS_FILE, {});
+    const remote = doc.exists ? doc.data() : {};
+
+    // Priority: existing Firestore keys > local file > .env fallback
+    const merged = normalizeSettings({ ...envDefaults, ...local, ...remote });
+    writeJsonFile(SETTINGS_FILE, merged);
+
+    // Ensure all runtime keys exist in Firestore `settings/bot`
+    const needsBackfill = !doc.exists || Object.keys(envDefaults).some(k => remote[k] === undefined);
+    if (needsBackfill) {
+      await docRef.set({ ...merged, updatedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
+      console.log('✅ [Firestore] Migrated/backfilled runtime config into Firestore settings/bot.');
     } else {
-      const merged = { ...DEFAULT_SETTINGS, ...local };
-      writeJsonFile(SETTINGS_FILE, merged);
-      await db.collection('settings').doc('bot').set(merged, { merge: true }).catch(() => {});
+      console.log(`✅ [Firestore] Synced bot settings from Cloud Firestore (price: ${merged.stars1DayPrice} XTR, freeLimit: ${merged.freeVideosLimit}, protectFreeVideos: ${merged.protectFreeVideos}).`);
     }
   } catch (err) {
     console.error('⚠️ [Firestore] Error syncing settings on boot:', err.message);
   }
 }
 
+/**
+ * Subscribe to real-time Firestore updates on `settings/bot` so changes take effect
+ * instantly without restarting the bot.
+ */
+export function watchSettingsInFirestore(onChange = null) {
+  if (!isFirestoreEnabled()) return null;
+  const db = getFirestoreDb();
+  if (!db) return null;
+
+  try {
+    const unsubscribe = db.collection('settings').doc('bot').onSnapshot(
+      (doc) => {
+        if (!doc.exists) return;
+        const normalized = normalizeSettings(doc.data());
+        writeJsonFile(SETTINGS_FILE, normalized);
+        if (typeof onChange === 'function') {
+          onChange(normalized);
+        }
+      },
+      (err) => {
+        console.error('⚠️ [Firestore] Settings live watcher error:', err.message);
+      }
+    );
+    console.log('✅ [Firestore] Live settings watcher active (settings/bot — no restart needed).');
+    return unsubscribe;
+  } catch (err) {
+    console.error('⚠️ [Firestore] Could not start live settings watcher:', err.message);
+    return null;
+  }
+}
+
 export function getBotSettings() {
   const stored = readJsonFile(SETTINGS_FILE, {});
-  return { ...DEFAULT_SETTINGS, ...stored };
+  return normalizeSettings(stored);
 }
 
 export function updateBotSettings(patch = {}) {
   const current = getBotSettings();
-  const updated = {
+  const updated = normalizeSettings({
     ...current,
     ...patch,
     updatedAt: new Date().toISOString()
-  };
+  });
   writeJsonFile(SETTINGS_FILE, updated);
 
   if (isFirestoreEnabled()) {
@@ -351,6 +426,28 @@ export function updateBotSettings(patch = {}) {
   }
 
   return updated;
+}
+
+export function getAdminChatId() {
+  const id = getBotSettings().adminChatId;
+  return id ? String(id) : null;
+}
+
+export function getConfiguredChannelId() {
+  const ch = getBotSettings().channelId;
+  return ch ? String(ch) : null;
+}
+
+export function getAutoSendOnStart() {
+  return Boolean(getBotSettings().autoSendOnStart);
+}
+
+export function getStarsPrice() {
+  return getBotSettings().stars1DayPrice;
+}
+
+export function getFreeVideosLimit() {
+  return getBotSettings().freeVideosLimit;
 }
 
 /**
@@ -458,7 +555,7 @@ export function unbanUser(chatId) {
 }
 
 export function isUserBanned(chatId) {
-  const adminId = process.env.ADMIN_CHAT_ID ? String(process.env.ADMIN_CHAT_ID) : null;
+  const adminId = getAdminChatId();
   if (adminId && String(chatId) === adminId) return false;
   const client = getClient(chatId);
   return Boolean(client?.isBanned);
@@ -506,6 +603,57 @@ export function getClients(activeOnly = false) {
 export function getClient(chatId) {
   const clients = readJsonFile(CLIENTS_FILE, {});
   return clients[String(chatId)] || null;
+}
+
+/**
+ * Lookup a client by numeric user ID OR @username (case-insensitive)
+ */
+export function findClientByIdentifier(identifier) {
+  if (!identifier) return null;
+  const raw = String(identifier).trim();
+  const clients = readJsonFile(CLIENTS_FILE, {});
+
+  // 1. Direct ID match
+  if (clients[raw]) {
+    return clients[raw];
+  }
+
+  // 2. Username match (with or without leading @)
+  const cleanUser = raw.replace(/^@/, '').toLowerCase();
+  if (!cleanUser) return null;
+
+  for (const client of Object.values(clients)) {
+    const clientUser = (client.username || '').replace(/^@/, '').toLowerCase();
+    if (clientUser && clientUser === cleanUser) {
+      return client;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Compute total Stars paid and purchase count for a specific client
+ */
+export function getClientPaymentSummary(chatId) {
+  const payments = Object.values(readJsonFile(PAYMENTS_FILE, {}));
+  const idStr = String(chatId);
+  let totalStars = 0;
+  let paidOrders = 0;
+  let giftOrders = 0;
+
+  for (const p of payments) {
+    if (String(p.chatId) !== idStr) continue;
+    const stars = Number(p.starsPaid) || 0;
+    if (stars > 0) {
+      totalStars += stars;
+      paidOrders++;
+    } else {
+      giftOrders++;
+    }
+  }
+
+  return { totalStars, paidOrders, giftOrders };
 }
 
 /**
@@ -627,7 +775,7 @@ export function markExpiryReminderSent(chatId, type, expiresAt) {
  * Check subscription status of a client
  */
 export function getSubscriptionStatus(chatId) {
-  const adminId = process.env.ADMIN_CHAT_ID ? String(process.env.ADMIN_CHAT_ID) : null;
+  const adminId = getAdminChatId();
   if (adminId && String(chatId) === adminId) {
     return {
       isSubscribed: true,
@@ -728,7 +876,7 @@ const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
  * Shared 24-hour free trial evaluation with automatic limit refresh after 24h
  */
 function evaluateFreeTrialAccess(chatId, status, nowMs = Date.now()) {
-  const freeLimit = parseInt(process.env.FREE_VIDEOS_LIMIT ?? '1', 10);
+  const freeLimit = getFreeVideosLimit();
   if (freeLimit <= 0) {
     return {
       allowed: false,

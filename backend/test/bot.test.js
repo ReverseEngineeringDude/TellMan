@@ -378,8 +378,10 @@ assert.ok(reminderMessages.some(m => m.chatId === '55443322' && m.text.includes(
 console.log('✅ Test 20 Passed: Auto expiry reminders notify before & after expiry without duplicates');
 
 // Test 21: 24-hour Free Limit Wait & Automatic Refresh
-const { incrementFreeVideoUsed } = await import('../src/storage.js');
+const { incrementFreeVideoUsed, getBotSettings, getStarsPrice, getFreeVideosLimit, getAdminChatId, getConfiguredChannelId, findClientByIdentifier, getClientPaymentSummary } = await import('../src/storage.js');
 const { buildVideoCaptionForUser } = await import('../src/channelManager.js');
+const prevSettingsSnapshot = getBotSettings();
+updateBotSettings({ freeVideosLimit: 1 });
 const t0 = Date.now();
 incrementFreeVideoUsed(44332211, t0);
 const blockedNow = canUserAccessVideo(44332211, t0 + 10 * 60 * 1000);
@@ -403,8 +405,7 @@ assert.strictEqual(vipCap, 'Sample Title', 'VIP user video caption should remain
 console.log('✅ Test 22 Passed: Video caption shows save/forward Premium prompt for free users only');
 
 // Test 23: Legacy Firestore free-trial 24h reset & no resurrection on merge
-const prevFreeLimit = process.env.FREE_VIDEOS_LIMIT;
-process.env.FREE_VIDEOS_LIMIT = '5';
+updateBotSettings({ freeVideosLimit: 5 });
 const twoDaysAgoIso = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
 const threeDaysAgoIso = new Date(Date.now() - 72 * 60 * 60 * 1000).toISOString();
 const legacyClients = JSON.parse(fs.readFileSync(clientsJsonPath, 'utf8'));
@@ -453,10 +454,61 @@ if (isFirestoreEnabled()) {
 const stillAllowed = await canUserAccessVideoAsync(33221100);
 assert.strictEqual(stillAllowed.allowed, true, 'User must still be allowed during refreshed cycle');
 assert.strictEqual(stillAllowed.remainingFree, 4, 'Remaining free count must reflect new cycle (4 left)');
-
-if (prevFreeLimit === undefined) delete process.env.FREE_VIDEOS_LIMIT;
-else process.env.FREE_VIDEOS_LIMIT = prevFreeLimit;
 console.log('✅ Test 23 Passed: Legacy 24h reset works and stale Firestore counts never resurrect');
+
+// Test 24: Live Firestore-backed config (no restart required)
+updateBotSettings({ stars1DayPrice: 25, freeVideosLimit: 4, autoSendOnStart: false });
+assert.strictEqual(getStarsPrice(), 25, 'Live stars price getter must reflect updated settings');
+assert.strictEqual(getFreeVideosLimit(), 4, 'Live free videos limit getter must reflect updated settings');
+assert.ok(getAdminChatId() !== undefined, 'Admin chat ID getter must be defined');
+assert.ok(getConfiguredChannelId() !== undefined, 'Channel ID getter must be defined');
+updateBotSettings(prevSettingsSnapshot);
+console.log('✅ Test 24 Passed: Live Firestore runtime settings getters & updates work without restart');
+
+// Test 25: Profile lookup by numeric user ID or @username + payment summary
+const byId = findClientByIdentifier('99887766');
+const byAtUser = findClientByIdentifier('@testuser');
+const byBareUser = findClientByIdentifier('TESTUSER');
+assert.ok(byId && byAtUser && byBareUser, 'Lookup must succeed by ID, @username, and case-insensitive bare username');
+assert.strictEqual(byId.id, byAtUser.id);
+assert.strictEqual(byId.id, byBareUser.id);
+const paySum = getClientPaymentSummary(99887766);
+assert.ok(paySum.totalStars >= 50, 'Payment summary must total Stars paid by user');
+console.log('✅ Test 25 Passed: Client profile lookup by ID or username & payment summary work');
+
+// Test 26: Connected channels/groups excludes private DMs
+const { getConnectedChannelsAndGroups } = await import('../src/channelRegistry.js');
+registerOrUpdateChannel({ id: '999000111', title: 'PrivateDM', type: 'private', status: 'active' });
+const connected = getConnectedChannelsAndGroups();
+assert.ok(!connected.some(c => String(c.id) === '999000111'), 'Private DMs must be excluded from connected channels/groups');
+removeChannel('999000111');
+console.log('✅ Test 26 Passed: Connected channels/groups filters out private DMs');
+
+// Test 27: Broadcast any media with caption to users, channels, or everywhere
+const { resolveBroadcastTargets } = await import('../src/broadcastManager.js');
+const channelTargets = resolveBroadcastTargets('channels');
+assert.ok(channelTargets.some(t => String(t.id) === '-1003865751619'), 'Channels segment must include primary active channel');
+const everywhereTargets = resolveBroadcastTargets('everywhere');
+assert.ok(everywhereTargets.length >= channelTargets.length, 'Everywhere segment must combine channels and users');
+
+const copiedCalls = [];
+const mockMediaBot = {
+  telegram: {
+    copyMessage: async (chatId, fromChatId, messageId, opts) => {
+      copiedCalls.push({ chatId, fromChatId, messageId, opts });
+      return { message_id: 99 };
+    },
+    sendMessage: async () => ({ message_id: 100 })
+  }
+};
+const mediaSummary = await broadcastMessageToAll(
+  mockMediaBot,
+  { fromChatId: 1296727385, messageId: 777, caption: 'Custom Giveaway Caption', delayMs: 0 },
+  { segment: 'channels', targetChatId: '-1003865751619' }
+);
+assert.strictEqual(mediaSummary.sent, 1, 'Media broadcast should send to target channel');
+assert.strictEqual(copiedCalls[0].opts.caption, 'Custom Giveaway Caption', 'Caption must be passed through to copyMessage');
+console.log('✅ Test 27 Passed: Media broadcast with caption works for channels, users, and everywhere');
 
 // Clean up temporary test artifacts (wait for async writes before deleting)
 await new Promise(r => setTimeout(r, 800));
@@ -466,6 +518,7 @@ if (isFirestoreEnabled()) {
   await db.collection('clients').doc('44332211').delete().catch(() => {});
   await db.collection('clients').doc('33221100').delete().catch(() => {});
   await db.collection('payments').doc('test_expiry_soon_charge').delete().catch(() => {});
+  await db.collection('settings').doc('bot').set(prevSettingsSnapshot, { merge: true }).catch(() => {});
 }
 fs.writeFileSync(clientsJsonPath, savedClientsRaw, 'utf8');
 fs.writeFileSync(paymentsPath, savedPaymentsRaw, 'utf8');

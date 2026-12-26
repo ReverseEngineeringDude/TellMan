@@ -6,7 +6,11 @@ import {
   activateSubscription,
   getSubscriptionStatus,
   getRevenueAnalytics,
-  getBotSettings
+  getBotSettings,
+  updateBotSettings,
+  getConfiguredChannelId,
+  findClientByIdentifier,
+  getClientPaymentSummary
 } from './storage.js';
 import { sendVideoToClient, broadcastVideo, getVideoConfig, setVideoConfig } from './videoManager.js';
 import {
@@ -46,7 +50,7 @@ export function createServer(bot) {
         username: bot?.botInfo?.username || 'chugan_video_bot',
         firstName: bot?.botInfo?.first_name || 'Chugan bot',
         id: bot?.botInfo?.id || '6557438353',
-        channelId: process.env.CHANNEL_ID || '-1003865751619'
+        channelId: getConfiguredChannelId() || '-1003865751619'
       },
       database: getFirestoreStatus(),
       channelVideosCount: getChannelVideoCount(),
@@ -106,6 +110,46 @@ export function createServer(bot) {
   // Get revenue & payment analytics
   app.get('/api/revenue', (req, res) => {
     res.json(getRevenueAnalytics());
+  });
+
+  // Get live bot settings (Firestore-backed, hot-reloaded)
+  app.get('/api/settings', (req, res) => {
+    res.json(getBotSettings());
+  });
+
+  // Update live bot settings in Firestore (no restart needed)
+  app.post('/api/settings', (req, res) => {
+    const allowed = [
+      'adminChatId',
+      'channelId',
+      'autoSendOnStart',
+      'stars1DayPrice',
+      'freeVideosLimit',
+      'protectFreeVideos',
+      'rateLimitSeconds',
+      'expiryRemindersEnabled'
+    ];
+    const patch = {};
+    for (const key of allowed) {
+      if (req.body?.[key] !== undefined) {
+        patch[key] = req.body[key];
+      }
+    }
+    const updated = updateBotSettings(patch);
+    res.json({ success: true, settings: updated });
+  });
+
+  // Lookup client profile by user ID or @username
+  app.get('/api/clients/:identifier', (req, res) => {
+    const client = findClientByIdentifier(req.params.identifier);
+    if (!client) {
+      return res.status(404).json({ error: 'Client not found' });
+    }
+    res.json({
+      client,
+      payments: getClientPaymentSummary(client.id),
+      subscriptionStatus: getSubscriptionStatus(client.id)
+    });
   });
 
   // Get registered clients
@@ -199,9 +243,9 @@ export function createServer(bot) {
     }
   });
 
-  // Broadcast custom announcement message to active clients (supports segment: 'all' | 'free' | 'vip')
+  // Broadcast custom announcement/media to users, connected channels/groups, or everywhere
   app.post('/api/broadcast-message', async (req, res) => {
-    const { message, parseMode = 'HTML', includeAdmin = false, segment = 'all' } = req.body;
+    const { message, parseMode = 'HTML', includeAdmin = false, segment = 'all', targetChatId = null } = req.body;
     if (!message || !String(message).trim()) {
       return res.status(400).json({ error: 'Missing required field: message' });
     }
@@ -210,7 +254,7 @@ export function createServer(bot) {
       const summary = await broadcastMessageToAll(
         bot,
         { text: String(message) },
-        { parseMode, includeAdmin: Boolean(includeAdmin), segment }
+        { parseMode, includeAdmin: Boolean(includeAdmin), segment, targetChatId }
       );
       return res.json({ success: true, broadcastSummary: summary });
     } catch (err) {

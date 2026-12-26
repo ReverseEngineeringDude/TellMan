@@ -9,7 +9,9 @@ import {
   loadClientsFromFirestore,
   loadStatsFromFirestore,
   loadPaymentsFromFirestore,
-  loadSettingsFromFirestore
+  loadSettingsFromFirestore,
+  watchSettingsInFirestore,
+  getConfiguredChannelId
 } from './storage.js';
 import { getVideoConfig } from './videoManager.js';
 import { getChannelVideoCount } from './channelManager.js';
@@ -59,6 +61,9 @@ async function main() {
   await loadPaymentsFromFirestore();
   await loadSettingsFromFirestore();
   await loadChannelsFromFirestore();
+  const stopSettingsWatcher = watchSettingsInFirestore((updated) => {
+    console.log(`🔄 [Firestore] Live settings updated (no restart needed): price=${updated.stars1DayPrice} XTR, freeLimit=${updated.freeVideosLimit}, autoSend=${updated.autoSendOnStart}, protectFree=${updated.protectFreeVideos}, rateLimit=${updated.rateLimitSeconds}s`);
+  });
 
   // 2. Initialize bot & API server
   const bot = createBot(BOT_TOKEN);
@@ -99,7 +104,7 @@ async function main() {
     const stats = getStats();
     const videoConfig = getVideoConfig();
     const channelVideos = getChannelVideoCount();
-    const channelName = process.env.CHANNEL_ID || process.env.TELEGRAM_CHANNEL || 'Not set';
+    const channelName = getConfiguredChannelId() || 'Not set';
     const channels = getChannels();
     const activeChannels = getChannels('active');
 
@@ -139,6 +144,9 @@ async function main() {
   // Graceful shutdown
   const stopHandler = (signal) => {
     console.log(`\n🛑 Received ${signal}. Shutting down gracefully...`);
+    try {
+      stopSettingsWatcher?.();
+    } catch {}
     try {
       expiryScheduler?.stop();
     } catch {}

@@ -8,6 +8,7 @@
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
     "index:channel": "node src/runIndexer.js",
+    "migrate:env": "node src/migrateEnvToFirestore.js",
     "test": "node test/bot.test.js"
   },
   "engines": {

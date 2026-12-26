@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { getFirestoreDb, isFirestoreEnabled } from './firebase.js';
+import { getConfiguredChannelId } from './storage.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -163,9 +164,9 @@ export function isChannelApproved(channelId) {
   if (!channelId) return false;
   const idStr = String(channelId);
 
-  // Check against env default channel
-  const envChannel = process.env.CHANNEL_ID || process.env.TELEGRAM_CHANNEL;
-  if (envChannel && String(envChannel) === idStr) {
+  // Check against Firestore-backed primary channel
+  const configuredChannel = getConfiguredChannelId();
+  if (configuredChannel && String(configuredChannel) === idStr) {
     return true;
   }
 
@@ -174,8 +175,41 @@ export function isChannelApproved(channelId) {
 }
 
 /**
+ * Get all actively connected channels & groups (excludes private DMs)
+ */
+export function getConnectedChannelsAndGroups() {
+  return getChannels('active').filter(c => c.type !== 'private');
+}
+
+/**
+ * Save enriched chat metadata (title, username, inviteLink, memberCount) for a channel/group
+ */
+export function updateChannelMetadata(channelId, meta = {}) {
+  const channels = readJsonFile(CHANNELS_FILE, {});
+  const idStr = String(channelId);
+  if (!channels[idStr]) return null;
+
+  channels[idStr] = {
+    ...channels[idStr],
+    ...(meta.title ? { title: meta.title } : {}),
+    ...(meta.username !== undefined ? { username: meta.username } : {}),
+    ...(meta.type ? { type: meta.type } : {}),
+    ...(meta.inviteLink !== undefined ? { inviteLink: meta.inviteLink } : {}),
+    ...(meta.memberCount !== undefined ? { memberCount: meta.memberCount } : {}),
+    updatedAt: new Date().toISOString()
+  };
+
+  writeJsonFile(CHANNELS_FILE, channels);
+  syncChannelToFirestore(channels[idStr]);
+  return {
+    ...channels[idStr],
+    videosCount: getVideosCountForChannel(idStr)
+  };
+}
+
+/**
  * Register or update a channel/group
- * By default, any new channel or group starts as 'pending' unless it matches the env channel.
+ * By default, any new channel or group starts as 'pending' unless it matches the configured channel.
  */
 export function registerOrUpdateChannel({
   id,
@@ -183,22 +217,24 @@ export function registerOrUpdateChannel({
   username = '',
   type = 'channel',
   addedBy = null,
-  status = null
+  status = null,
+  inviteLink = null,
+  memberCount = null
 }) {
   const channels = readJsonFile(CHANNELS_FILE, {});
   const idStr = String(id);
   const existing = channels[idStr];
   const now = new Date().toISOString();
 
-  const envChannel = process.env.CHANNEL_ID || process.env.TELEGRAM_CHANNEL;
-  const isEnvChannel = envChannel && String(envChannel) === idStr;
+  const configuredChannel = getConfiguredChannelId();
+  const isDefaultChannel = configuredChannel && String(configuredChannel) === idStr;
 
   // Preserve existing status unless explicitly supplied
   let finalStatus = status;
   if (!finalStatus) {
     if (existing?.status) {
       finalStatus = existing.status;
-    } else if (isEnvChannel) {
+    } else if (isDefaultChannel) {
       finalStatus = 'active';
     } else {
       finalStatus = 'pending'; // Manual admin connection required!
@@ -211,6 +247,8 @@ export function registerOrUpdateChannel({
     username: username || existing?.username || '',
     type: type || existing?.type || 'channel',
     status: finalStatus,
+    inviteLink: inviteLink || existing?.inviteLink || null,
+    memberCount: memberCount !== null && memberCount !== undefined ? memberCount : (existing?.memberCount ?? null),
     addedBy: addedBy || existing?.addedBy || null,
     addedAt: existing?.addedAt || now,
     updatedAt: now

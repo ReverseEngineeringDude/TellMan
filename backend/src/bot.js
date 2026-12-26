@@ -4,6 +4,8 @@ import {
   getClients,
   getStats,
   getClient,
+  findClientByIdentifier,
+  getClientPaymentSummary,
   activateSubscription,
   getSubscriptionStatus,
   getSubscriptionStatusAsync,
@@ -18,11 +20,16 @@ import {
   getBannedUsers,
   getBotSettings,
   updateBotSettings,
+  getAdminChatId,
+  getConfiguredChannelId,
+  getAutoSendOnStart,
+  getStarsPrice,
+  getFreeVideosLimit,
   getRevenueAnalytics
 } from './storage.js';
 import { getFirestoreStatus } from './firebase.js';
 import { sendVideoToClient, broadcastVideo, getVideoConfig, setVideoConfig } from './videoManager.js';
-import { broadcastMessageToAll, filterRecipientsBySegment } from './broadcastManager.js';
+import { broadcastMessageToAll, filterRecipientsBySegment, resolveBroadcastTargets } from './broadcastManager.js';
 import { UserRateLimiter } from './rateLimiter.js';
 import {
   addChannelVideo,
@@ -35,9 +42,11 @@ import {
 import {
   initChannelRegistry,
   getChannels,
+  getConnectedChannelsAndGroups,
   getChannel,
   isChannelApproved,
   registerOrUpdateChannel,
+  updateChannelMetadata,
   setChannelStatus,
   removeChannel
 } from './channelRegistry.js';
@@ -48,12 +57,9 @@ export function createBot(token) {
   }
 
   const bot = new Telegraf(token);
-  const adminChatId = process.env.ADMIN_CHAT_ID ? String(process.env.ADMIN_CHAT_ID) : null;
-  const configuredChannel = process.env.CHANNEL_ID || process.env.TELEGRAM_CHANNEL;
-  const autoSendOnStart = process.env.AUTO_SEND_ON_START === 'true';
 
-  // Initialize Channel Registry with configured default channel
-  initChannelRegistry(configuredChannel, 'Collections');
+  // Initialize Channel Registry with live Firestore-backed default channel
+  initChannelRegistry(getConfiguredChannelId(), 'Collections');
 
   // Global Error Handler to ensure the bot never crashes
   bot.catch((err, ctx) => {
@@ -63,10 +69,11 @@ export function createBot(token) {
     } catch {}
   });
 
-  // Helper to check if a user is admin
+  // Helper to check if a user is admin (always reads live Firestore setting!)
   const isAdmin = (ctx) => {
-    if (!adminChatId) return true; // If admin ID is not set, allow sender
-    return String(ctx.from?.id) === adminChatId;
+    const adminId = getAdminChatId();
+    if (!adminId) return true; // If admin ID is not set, allow sender
+    return String(ctx.from?.id) === adminId;
   };
 
   // Main Persistent Keyboard Menu (clean, non-emojified UI)
@@ -213,7 +220,8 @@ export function createBot(token) {
     const chat = member?.chat;
     const newStatus = member?.new_chat_member?.status;
 
-    if (!chat) return;
+    if (!chat || chat.type === 'private') return;
+    const adminChatId = getAdminChatId();
 
     // Bot removed or left
     if (newStatus === 'kicked' || newStatus === 'left') {
@@ -232,7 +240,7 @@ export function createBot(token) {
     }
 
     if (newStatus === 'administrator' || newStatus === 'member') {
-      const defaultChannel = configuredChannel;
+      const defaultChannel = getConfiguredChannelId();
       const isPreApproved = defaultChannel && String(chat.id) === String(defaultChannel);
 
       const chRecord = registerOrUpdateChannel({
@@ -291,9 +299,9 @@ export function createBot(token) {
   // CLIENT COMMANDS & INTERACTIONS
   // ==========================================
 
-  // Send Telegram Stars Invoice for 1-Day Pass
+  // Send Telegram Stars Invoice for 1-Day Pass (live Firestore price)
   const sendStarsInvoice = async (chatId) => {
-    const starsPrice = parseInt(process.env.STARS_1DAY_PRICE || '50', 10);
+    const starsPrice = getStarsPrice();
     return await bot.telegram.sendInvoice(chatId, {
       title: '1-Day Premium Video Pass',
       description: '24 hours of unlimited videos, plus permission to save and forward any video without waiting.',
@@ -325,8 +333,8 @@ export function createBot(token) {
     }
     const videoCount = getChannelVideoCount();
     const subStatus = await getSubscriptionStatusAsync(ctx.chat.id);
-    const starsPrice = parseInt(process.env.STARS_1DAY_PRICE || '50', 10);
-    const freeLimit = parseInt(process.env.FREE_VIDEOS_LIMIT ?? '1', 10);
+    const starsPrice = getStarsPrice();
+    const freeLimit = getFreeVideosLimit();
     const safeName = escapeHtml(user.first_name || 'there');
 
     const accountStatus = subStatus.isSubscribed
@@ -381,8 +389,8 @@ Tap <b>Watch Video</b> below to claim your free preview, or unlock <b>Premium</b
       ...Markup.inlineKeyboard(inlineButtons)
     });
 
-    // If auto-send on start is configured
-    if (autoSendOnStart) {
+    // If auto-send on start is configured in Firestore
+    if (getAutoSendOnStart()) {
       await handleRandomVideo(ctx);
     }
   });
@@ -412,7 +420,7 @@ Tap <b>Watch Video</b> below to claim your free preview, or unlock <b>Premium</b
     }
 
     const access = await canUserAccessVideoAsync(ctx.chat.id);
-    const starsPrice = parseInt(process.env.STARS_1DAY_PRICE || '50', 10);
+    const starsPrice = getStarsPrice();
 
     if (!access.allowed) {
       if (access.reason === 'banned') {
@@ -470,7 +478,7 @@ Upgrade now to keep watching immediately without waiting.
   // Plan / Subscribe Commands
   const showSubscriptionPlan = async (ctx) => {
     const subStatus = await getSubscriptionStatusAsync(ctx.chat.id);
-    const starsPrice = parseInt(process.env.STARS_1DAY_PRICE || '50', 10);
+    const starsPrice = getStarsPrice();
 
     if (subStatus.isSubscribed) {
       const expText = subStatus.isAdmin
@@ -492,7 +500,7 @@ Upgrade now to keep watching immediately without waiting.
       );
     }
 
-    const freeLimit = parseInt(process.env.FREE_VIDEOS_LIMIT ?? '1', 10);
+    const freeLimit = getFreeVideosLimit();
     const planMsg = `
 <b>TellMan Premium Pass (24 Hours)</b>
 
@@ -584,6 +592,7 @@ Tap below to pay securely using your Telegram Stars balance:
     );
 
     // Notify admin of sale
+    const adminChatId = getAdminChatId();
     if (adminChatId && String(ctx.chat.id) !== adminChatId) {
       await bot.telegram.sendMessage(
         adminChatId,
@@ -644,6 +653,7 @@ Send your message below (text, photo, or video). Your request will be forwarded 
     );
 
     // Send notification to admin
+    const adminChatId = getAdminChatId();
     if (adminChatId) {
       const fromUser = ctx.from;
       const userName = [fromUser.first_name, fromUser.last_name].filter(Boolean).join(' ');
@@ -810,8 +820,12 @@ ${escapeHtml(userMessageText || '(Media attached)')}
 
       const adminKeyboard = Markup.inlineKeyboard([
         [
-          Markup.button.callback('📣 Message All Users', 'admin_prompt_bcast_message'),
+          Markup.button.callback('📣 Broadcast Media / Text', 'admin_prompt_bcast_message'),
           Markup.button.callback('🎲 Broadcast Video', 'admin_prompt_bcast_random')
+        ],
+        [
+          Markup.button.callback('📋 Clients & Profiles', 'admin_list_clients'),
+          Markup.button.callback('📡 Channels & Groups', 'admin_list_channels')
         ],
         [
           Markup.button.callback('💰 Revenue Analytics', 'admin_revenue'),
@@ -822,10 +836,9 @@ ${escapeHtml(userMessageText || '(Media attached)')}
           Markup.button.callback(reminderLabel, 'admin_toggle_reminders')
         ],
         [
-          Markup.button.callback('📋 View Clients', 'admin_list_clients'),
-          Markup.button.callback('📡 Joined Channels', 'admin_list_channels')
-        ],
-        [Markup.button.callback('🔄 Sync Firebase DB', 'admin_sync_db')]
+          Markup.button.callback('⚙️ Live Settings', 'admin_settings'),
+          Markup.button.callback('🔄 Sync Firebase DB', 'admin_sync_db')
+        ]
       ]);
 
       return ctx.reply(adminStatsMsg, { parse_mode: 'HTML', ...adminKeyboard });
@@ -834,7 +847,8 @@ ${escapeHtml(userMessageText || '(Media attached)')}
     const access = await canUserAccessVideoAsync(ctx.chat.id);
     const client = getClient(ctx.chat.id);
     const subStatus = access.status || getSubscriptionStatus(ctx.chat.id);
-    const starsPrice = parseInt(process.env.STARS_1DAY_PRICE || '50', 10);
+    const starsPrice = getStarsPrice();
+    const payments = getClientPaymentSummary(ctx.chat.id);
 
     let subText;
     if (subStatus.isSubscribed) {
@@ -848,13 +862,16 @@ ${escapeHtml(userMessageText || '(Media attached)')}
       subText = `Free Limit Reached (Refreshes in ${waitText})`;
     }
 
+    const handle = client?.username ? client.username : 'Not set';
     const userStatsMsg = `
-<b>My Account &amp; Watch Summary</b>
+<b>My Profile &amp; Account</b>
 
 • <b>Name:</b> ${escapeHtml(client?.firstName || ctx.from.first_name || 'User')}
+• <b>Username:</b> ${escapeHtml(handle)}
 • <b>User ID:</b> <code>${ctx.chat.id}</code>
 • <b>Plan Status:</b> ${subText}
 • <b>Videos Watched:</b> ${client?.videosReceived || 0}
+• <b>Total Stars Paid:</b> ${payments.totalStars} XTR
 • <b>Member Since:</b> ${client?.firstSeen ? new Date(client.firstSeen).toLocaleDateString() : 'Today'}
 `.trim();
 
@@ -894,7 +911,7 @@ ${escapeHtml(userMessageText || '(Media attached)')}
       plan: `${days}_day_gift`,
       durationMs,
       starsPaid: 0,
-      chargeId: 'admin_gift'
+      chargeId: `admin_gift_${targetChatId}_${Date.now()}`
     });
 
     if (!sub) {
@@ -925,28 +942,26 @@ ${escapeHtml(userMessageText || '(Media attached)')}
 /start - Open main menu
 /random - Watch a video
 /plan - View Premium Pass benefits &amp; pricing
-/stats - View your account and subscription status
+/profile - View your profile and subscription status
 /request - Request a video or contact support
 /cancel - Cancel current action
 /help - Show this help guide
 `.trim();
 
     if (isAdmin(ctx)) {
-      helpMsg += `\n\n👑 <b>Admin Instructions:</b>
-1. <b>Manual Channel Connect:</b> When adding this bot to a channel or group, it starts as Disconnected. Use <code>/channels</code> or <code>/connect_channel &lt;id&gt;</code> to connect it!
-2. <b>Reply to Users:</b> Swipe & reply to any user request, or use <code>/reply &lt;user_id&gt; &lt;text&gt;</code>!
-3. <b>Commands:</b>
-   • /channels - View joined channels/groups details & status
-   • /connect_channel &lt;id&gt; - Connect & allow channel/group
-   • /disconnect_channel &lt;id&gt; - Disconnect channel/group
-   • /leave_channel &lt;id&gt; - Force bot to leave a channel or group
+      helpMsg += `\n\n<b>Admin Commands:</b>
+   • /settings - View live Firestore settings (no restart needed)
+   • /set &lt;key&gt; &lt;value&gt; - Update any setting live in Firestore
+   • /user &lt;@username|id&gt; - View any client profile + quick actions
+   • /channels - View &amp; access connected channels/groups
+   • /connect_channel &lt;id&gt; | /disconnect_channel &lt;id&gt; | /leave_channel &lt;id&gt;
+   • /announce [msg] - Broadcast ANY media with caption (Users / VIP / Free / Channels / Everywhere)
    • /reply &lt;user_id&gt; &lt;message&gt; - Reply directly to user
-   • /grant_sub &lt;user_id&gt; [days] - Grant VIP subscription
-   • /announce [message] - Send segmented announcement (All / Free / VIP)
+   • /grant_sub &lt;user_id&gt; [days] - Grant Premium Pass
    • /revenue - View Stars revenue &amp; payment analytics
-   • /ban &lt;user_id&gt; [reason] | /unban &lt;user_id&gt; | /banlist - Manage user blocklist
-   • /protect_free [on|off] - Toggle saving restriction on free videos (VIP always saves)
-   • /reminders [on|off] - Toggle auto VIP expiry reminders
+   • /ban &lt;user_id&gt; [reason] | /unban &lt;user_id&gt; | /banlist - Manage blocklist
+   • /protect_free [on|off] - Toggle saving lock on free videos (VIP always saves)
+   • /reminders [on|off] - Toggle auto expiry reminders
    • /broadcast_random - Send a random video to all clients
    • /sync_channel &lt;min_id&gt; &lt;max_id&gt; - Scan channel message IDs
    • /clear_channel - Clear catalog`;
@@ -1021,11 +1036,26 @@ ${escapeHtml(userMessageText || '(Media attached)')}
       }
     }
 
-    // 1b. Admin composing broadcast announcement to all/segmented users
+    // 1b. Admin editing caption on pending broadcast draft
+    if (isAdmin(ctx) && adminSession?.state === 'WAITING_BROADCAST_CAPTION' && adminSession?.draft) {
+      if (msg.text === '/cancel') {
+        userSessions.set(ctx.from.id, { state: 'PENDING_ADMIN_BROADCAST', draft: adminSession.draft });
+        return showBroadcastSegmentConfirm(ctx, adminSession.draft, adminSession.previewText || '');
+      }
+      const newCaption = msg.text || msg.caption || '';
+      const updatedDraft = {
+        ...adminSession.draft,
+        caption: newCaption
+      };
+      const previewText = `\n\n<b>Caption Preview:</b>\n<blockquote>${escapeHtml(newCaption.slice(0, 350))}${newCaption.length > 350 ? '...' : ''}</blockquote>`;
+      return showBroadcastSegmentConfirm(ctx, updatedDraft, previewText, adminSession.targetChatId || null);
+    }
+
+    // 1c. Admin composing broadcast (ANY media + caption or text) to users / channels / groups
     if (isAdmin(ctx) && adminSession?.state === 'WAITING_ADMIN_BROADCAST') {
       if (msg.text === '/cancel') {
         userSessions.delete(ctx.from.id);
-        return ctx.reply('❌ Broadcast cancelled.', mainKeyboard);
+        return ctx.reply('Broadcast cancelled.', mainKeyboard);
       }
 
       if (msg.text && (msg.text.startsWith('/') || MAIN_MENU_BUTTON_LABELS.has(msg.text))) {
@@ -1033,15 +1063,30 @@ ${escapeHtml(userMessageText || '(Media attached)')}
         return next();
       }
 
-      const draft = msg.text
-        ? { text: `📢 <b>Announcement</b>\n\n${escapeHtml(msg.text)}` }
-        : { fromChatId: ctx.chat.id, messageId: msg.message_id };
+      const isMedia = Boolean(
+        msg.photo || msg.video || msg.document || msg.audio ||
+        msg.voice || msg.animation || msg.sticker || msg.video_note
+      );
 
-      const previewText = msg.text
-        ? `\n\n<b>Preview:</b>\n<blockquote>${escapeHtml(msg.text.slice(0, 350))}${msg.text.length > 350 ? '...' : ''}</blockquote>`
-        : '\n\n<b>Preview:</b> <i>Media/formatted message ready to copy to users.</i>';
+      const draft = (msg.text && !isMedia)
+        ? { text: escapeHtml(msg.text) }
+        : {
+            fromChatId: ctx.chat.id,
+            messageId: msg.message_id,
+            captionEntities: msg.caption_entities || undefined,
+            isMedia
+          };
 
-      return showBroadcastSegmentConfirm(ctx, draft, previewText);
+      let previewText = '';
+      if (msg.text && !isMedia) {
+        previewText = `\n\n<b>Preview:</b>\n<blockquote>${escapeHtml(msg.text.slice(0, 350))}${msg.text.length > 350 ? '...' : ''}</blockquote>`;
+      } else if (msg.caption) {
+        previewText = `\n\n<b>Media + Caption Preview:</b>\n<blockquote>${escapeHtml(msg.caption.slice(0, 350))}${msg.caption.length > 350 ? '...' : ''}</blockquote>`;
+      } else {
+        previewText = '\n\n<b>Preview:</b> <i>Media message ready (tap Edit Caption to add a caption).</i>';
+      }
+
+      return showBroadcastSegmentConfirm(ctx, draft, previewText, adminSession.targetChatId || null);
     }
 
     // 2. User waiting to submit request / doubt
@@ -1193,73 +1238,113 @@ ${escapeHtml(userMessageText || '(Media attached)')}
   });
 
   // ==========================================
-  // ADMIN SEGMENTED ANNOUNCEMENTS
+  // ADMIN SEGMENTED BROADCAST (ANY MEDIA + CAPTION)
   // ==========================================
 
-  const showBroadcastSegmentConfirm = async (ctx, draft, previewText) => {
+  const showBroadcastSegmentConfirm = async (ctx, draft, previewText, targetChatId = null) => {
     await loadClientsFromFirestore();
     const allRecipients = filterRecipientsBySegment('all');
     const freeRecipients = filterRecipientsBySegment('free');
     const vipRecipients = filterRecipientsBySegment('vip');
+    const connectedChats = getConnectedChannelsAndGroups();
 
     userSessions.set(ctx.from.id, {
       state: 'PENDING_ADMIN_BROADCAST',
-      draft
+      draft,
+      previewText,
+      targetChatId
     });
 
+    if (targetChatId) {
+      const ch = getChannel(targetChatId);
+      const chatLabel = ch?.title || targetChatId;
+      const rows = [
+        [Markup.button.callback(`Post to ${chatLabel.slice(0, 22)}`, 'admin_confirm_bcast_target')]
+      ];
+      if (draft.fromChatId) {
+        rows.push([Markup.button.callback('Edit / Add Caption', 'admin_edit_bcast_caption')]);
+      }
+      rows.push([Markup.button.callback('Cancel', 'admin_cancel_bcast_message')]);
+
+      return ctx.reply(
+        `<b>Confirm Post to Connected Chat</b>\n\n` +
+        `• <b>Destination:</b> <b>${escapeHtml(chatLabel)}</b> (<code>${targetChatId}</code>)` +
+        previewText,
+        { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) }
+      );
+    }
+
+    const everywhereCount = allRecipients.length + connectedChats.length;
+    const rows = [
+      [Markup.button.callback(`All Users (${allRecipients.length})`, 'admin_confirm_bcast_all')],
+      [
+        Markup.button.callback(`Free Only (${freeRecipients.length})`, 'admin_confirm_bcast_free'),
+        Markup.button.callback(`VIP Only (${vipRecipients.length})`, 'admin_confirm_bcast_vip')
+      ],
+      [
+        Markup.button.callback(`Channels & Groups (${connectedChats.length})`, 'admin_confirm_bcast_channels'),
+        Markup.button.callback(`Everywhere (${everywhereCount})`, 'admin_confirm_bcast_everywhere')
+      ]
+    ];
+    if (draft.fromChatId) {
+      rows.push([Markup.button.callback('Edit / Add Caption', 'admin_edit_bcast_caption')]);
+    }
+    rows.push([Markup.button.callback('Cancel', 'admin_cancel_bcast_message')]);
+
     return ctx.reply(
-      `📣 <b>Choose Target Audience &amp; Confirm Broadcast</b>\n\n` +
+      `<b>Choose Target Audience &amp; Confirm Broadcast</b>\n\n` +
       `• <b>All Users:</b> ${allRecipients.length}\n` +
       `• <b>Free Users Only:</b> ${freeRecipients.length}\n` +
-      `• <b>VIP Users Only:</b> ${vipRecipients.length}` +
+      `• <b>VIP Users Only:</b> ${vipRecipients.length}\n` +
+      `• <b>Connected Channels &amp; Groups:</b> ${connectedChats.length}` +
       previewText,
       {
         parse_mode: 'HTML',
-        ...Markup.inlineKeyboard([
-          [Markup.button.callback(`📣 Send to ALL (${allRecipients.length})`, 'admin_confirm_bcast_all')],
-          [
-            Markup.button.callback(`🆓 Free Only (${freeRecipients.length})`, 'admin_confirm_bcast_free'),
-            Markup.button.callback(`⭐ VIP Only (${vipRecipients.length})`, 'admin_confirm_bcast_vip')
-          ],
-          [Markup.button.callback('❌ Cancel', 'admin_cancel_bcast_message')]
-        ])
+        ...Markup.inlineKeyboard(rows)
       }
     );
   };
 
-  const promptAdminBroadcastMessage = async (ctx) => {
-    if (!isAdmin(ctx)) return ctx.reply('⛔ Admin only.');
+  const promptAdminBroadcastMessage = async (ctx, targetChatId = null) => {
+    if (!isAdmin(ctx)) return ctx.reply('Admin only.');
 
     await loadClientsFromFirestore();
     const allRecipients = filterRecipientsBySegment('all');
     const freeRecipients = filterRecipientsBySegment('free');
     const vipRecipients = filterRecipientsBySegment('vip');
+    const connectedChats = getConnectedChannelsAndGroups();
 
-    if (allRecipients.length === 0) {
-      return ctx.reply('⚠️ No active non-banned users found to message yet.');
+    if (!targetChatId && allRecipients.length === 0 && connectedChats.length === 0) {
+      return ctx.reply('No active users or connected channels/groups found yet.');
     }
 
-    userSessions.set(ctx.from.id, { state: 'WAITING_ADMIN_BROADCAST' });
+    userSessions.set(ctx.from.id, { state: 'WAITING_ADMIN_BROADCAST', targetChatId });
+
+    const destLine = targetChatId
+      ? `<b>Target:</b> <b>${escapeHtml(getChannel(targetChatId)?.title || targetChatId)}</b> (<code>${targetChatId}</code>)`
+      : `<b>Available Targets:</b> ${allRecipients.length} Users (${freeRecipients.length} Free / ${vipRecipients.length} VIP) + ${connectedChats.length} Connected Channels/Groups`;
 
     return ctx.reply(
-      `📣 <b>Send Segmented Announcement / Notice</b>\n\n` +
-      `👥 <b>Available Audiences:</b> ${allRecipients.length} Total (${freeRecipients.length} Free / ${vipRecipients.length} VIP)\n\n` +
-      `✍️ <b>Send your message below!</b>\n` +
-      `<i>Send text (maintenance, giveaway, promo) or any photo/video/document with caption. Next, choose All, Free Only, or VIP Only.</i>\n\n` +
-      `<i>Type /cancel anytime to abort.</i>`,
+      `<b>Broadcast Any Media or Message</b>\n\n` +
+      `${destLine}\n\n` +
+      `Send anything below:\n` +
+      `• Text announcement\n` +
+      `• Photo, video, GIF, document, audio, or voice (with caption)\n` +
+      `• Forwarded post (sent cleanly without forward tag)\n\n` +
+      `<i>Captions and formatting are preserved. You can also edit/add a caption on the next step. Type /cancel to abort.</i>`,
       {
         parse_mode: 'HTML',
         ...Markup.inlineKeyboard([
-          [Markup.button.callback('❌ Cancel', 'admin_cancel_bcast_message')]
+          [Markup.button.callback('Cancel', 'admin_cancel_bcast_message')]
         ])
       }
     );
   };
 
-  bot.command(['announce', 'msgall', 'send_all'], async (ctx) => {
-    if (!isAdmin(ctx)) return ctx.reply('⛔ Only admins can send announcements.');
+  bot.command(['announce', 'msgall', 'send_all', 'broadcast_msg'], async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply('Only admins can send broadcasts.');
 
-    const text = ctx.message.text.replace(/^\/(announce|msgall|send_all)(@\w+)?\s*/i, '').trim();
+    const text = ctx.message.text.replace(/^\/(announce|msgall|send_all|broadcast_msg)(@\w+)?\s*/i, '').trim();
     if (!text) {
       return promptAdminBroadcastMessage(ctx);
     }
@@ -1267,7 +1352,7 @@ ${escapeHtml(userMessageText || '(Media attached)')}
     const previewText = `\n\n<b>Preview:</b>\n<blockquote>${escapeHtml(text.slice(0, 350))}${text.length > 350 ? '...' : ''}</blockquote>`;
     return showBroadcastSegmentConfirm(
       ctx,
-      { text: `📢 <b>Announcement</b>\n\n${escapeHtml(text)}` },
+      { text: escapeHtml(text) },
       previewText
     );
   });
@@ -1278,14 +1363,30 @@ ${escapeHtml(userMessageText || '(Media attached)')}
     await promptAdminBroadcastMessage(ctx);
   });
 
+  bot.action('admin_edit_bcast_caption', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    const session = userSessions.get(ctx.from.id);
+    if (!session?.draft) {
+      return ctx.answerCbQuery('Draft expired');
+    }
+    userSessions.set(ctx.from.id, {
+      state: 'WAITING_BROADCAST_CAPTION',
+      draft: session.draft,
+      previewText: session.previewText,
+      targetChatId: session.targetChatId || null
+    });
+    await ctx.answerCbQuery();
+    await ctx.reply('Send the new caption text for this media message (or /cancel to keep current caption):');
+  });
+
   bot.action('admin_cancel_bcast_message', async (ctx) => {
     if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
     userSessions.delete(ctx.from.id);
     await ctx.answerCbQuery('Cancelled');
-    await ctx.reply('❌ Announcement broadcast cancelled.');
+    await ctx.reply('Broadcast cancelled.');
   });
 
-  bot.action(/^admin_confirm_bcast_(all|free|vip|message)$/, async (ctx) => {
+  bot.action(/^admin_confirm_bcast_(all|free|vip|channels|everywhere|target|message)$/, async (ctx) => {
     if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
 
     const rawSeg = ctx.match[1];
@@ -1293,33 +1394,43 @@ ${escapeHtml(userMessageText || '(Media attached)')}
     const session = userSessions.get(ctx.from.id);
     if (!session || session.state !== 'PENDING_ADMIN_BROADCAST' || !session.draft) {
       await ctx.answerCbQuery('Draft expired');
-      return ctx.reply('⚠️ Broadcast draft expired. Use /announce or tap 📣 Message All Users to start again.');
+      return ctx.reply('Broadcast draft expired. Use /announce or tap Broadcast Media / Text to start again.');
     }
 
     const draft = session.draft;
+    const targetChatId = rawSeg === 'target' ? session.targetChatId : null;
     userSessions.delete(ctx.from.id);
-    await ctx.answerCbQuery(`Sending to ${segment.toUpperCase()}...`);
+    await ctx.answerCbQuery('Sending broadcast...');
 
-    const segmentLabel = segment === 'vip' ? 'VIP Users' : (segment === 'free' ? 'Free Users' : 'All Active Users');
-    const statusMsg = await ctx.reply(`📣 Sending announcement to <b>${segmentLabel}</b>...`, { parse_mode: 'HTML' });
+    const labelMap = {
+      all: 'All Active Users',
+      free: 'Free Users',
+      vip: 'VIP Users',
+      channels: 'Connected Channels & Groups',
+      everywhere: 'All Users + Connected Channels/Groups',
+      target: getChannel(targetChatId)?.title || String(targetChatId)
+    };
+    const segmentLabel = labelMap[rawSeg] || segment;
+    const statusMsg = await ctx.reply(`Sending broadcast to <b>${escapeHtml(segmentLabel)}</b>...`, { parse_mode: 'HTML' });
 
     const summary = await broadcastMessageToAll(bot, draft, {
-      segment,
+      segment: rawSeg === 'target' ? 'channels' : segment,
+      targetChatId,
       onProgress: async (done, total, partial) => {
         await bot.telegram.editMessageText(
           ctx.chat.id,
           statusMsg.message_id,
           undefined,
-          `📣 Sending to ${segmentLabel}... (${done}/${total}) • Delivered: ${partial.sent}`
+          `Sending to ${segmentLabel}... (${done}/${total}) • Delivered: ${partial.sent}`
         ).catch(() => {});
       }
     });
 
     await ctx.reply(
-      `✅ <b>Announcement Broadcast Completed!</b>\n\n` +
-      `• <b>Audience Segment:</b> ${segmentLabel}\n` +
+      `<b>Broadcast Completed</b>\n\n` +
+      `• <b>Target:</b> ${escapeHtml(segmentLabel)}\n` +
       `• <b>Total Targeted:</b> ${summary.total}\n` +
-      `• <b>Successfully Delivered:</b> ${summary.sent}\n` +
+      `• <b>Delivered:</b> ${summary.sent} (Users: ${summary.usersSent || 0}, Channels/Groups: ${summary.channelsSent || 0})\n` +
       `• <b>Blocked / Deactivated:</b> ${summary.blocked}\n` +
       `• <b>Other Failures:</b> ${Math.max(0, summary.failed - summary.blocked)}`,
       { parse_mode: 'HTML' }
@@ -1403,6 +1514,7 @@ ${escapeHtml(userMessageText || '(Media attached)')}
     if (!targetId) {
       return ctx.reply('Usage: <code>/ban &lt;user_id&gt; [reason]</code>', { parse_mode: 'HTML' });
     }
+    const adminChatId = getAdminChatId();
     if (adminChatId && String(targetId) === adminChatId) {
       return ctx.reply('⚠️ You cannot ban the admin account.');
     }
@@ -1435,6 +1547,7 @@ ${escapeHtml(userMessageText || '(Media attached)')}
   bot.action(/^admin_ban_(\d+)$/, async (ctx) => {
     if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
     const targetId = ctx.match[1];
+    const adminChatId = getAdminChatId();
     if (adminChatId && String(targetId) === adminChatId) {
       return ctx.answerCbQuery('Cannot ban admin');
     }
@@ -1515,7 +1628,7 @@ ${escapeHtml(userMessageText || '(Media attached)')}
     const parts = ctx.message.text.split(' ').filter(Boolean);
     const minId = parseInt(parts[1], 10);
     const maxId = parseInt(parts[2], 10);
-    const channel = configuredChannel;
+    const channel = getConfiguredChannelId();
 
     if (!channel) {
       return ctx.reply('⚠️ Please set CHANNEL_ID in your .env file first (e.g. @your_channel).');
@@ -1579,7 +1692,172 @@ ${escapeHtml(userMessageText || '(Media attached)')}
     return ctx.reply('🗑️ Channel video catalog has been cleared.');
   });
 
-  // Admin list clients (sorted by most recently seen, showing Free vs VIP status)
+  // Admin Client Profile Viewer (by numeric ID or @username)
+  const showClientProfile = async (ctx, identifier) => {
+    await loadClientsFromFirestore();
+    const client = findClientByIdentifier(identifier);
+    if (!client) {
+      return ctx.reply(
+        `No client found matching <code>${escapeHtml(identifier)}</code>.\n` +
+        `Try a numeric user ID (e.g. <code>/user 1296727385</code>) or username (e.g. <code>/user @username</code>).`,
+        { parse_mode: 'HTML' }
+      );
+    }
+
+    const sub = getSubscriptionStatus(client.id);
+    const payments = getClientPaymentSummary(client.id);
+    const freeLimit = getFreeVideosLimit();
+    const statusLabel = client.isBanned
+      ? `Banned (${escapeHtml(client.banReason || 'Blocked by admin')})`
+      : (client.isActive === false ? 'Inactive / Blocked Bot' : 'Active');
+
+    const planLabel = sub.isSubscribed
+      ? (sub.isAdmin ? 'Admin Access' : `Premium (${sub.remainingHours}h left, expires ${new Date(sub.expiresAt).toLocaleString()})`)
+      : `Free (${client.freeVideosUsed || 0}/${freeLimit} used in current 24h cycle)`;
+
+    const fullName = [client.firstName, client.lastName].filter(Boolean).join(' ') || 'User';
+    const userHandle = client.username || 'No username';
+
+    const profileMsg = `
+<b>Client Profile</b>
+
+• <b>Name:</b> <a href="tg://user?id=${client.id}">${escapeHtml(fullName)}</a>
+• <b>Username:</b> ${escapeHtml(userHandle)}
+• <b>User ID:</b> <code>${client.id}</code>
+• <b>Account Status:</b> ${statusLabel}
+• <b>Plan:</b> ${planLabel}
+• <b>Videos Watched:</b> ${client.videosReceived || 0}
+• <b>Stars Paid:</b> ${payments.totalStars} XTR (${payments.paidOrders} paid, ${payments.giftOrders} gifts)
+• <b>First Seen:</b> ${client.firstSeen ? new Date(client.firstSeen).toLocaleString() : 'N/A'}
+• <b>Last Active:</b> ${client.lastSeen ? new Date(client.lastSeen).toLocaleString() : 'N/A'}
+• <b>Last Video:</b> ${client.lastVideoAt ? new Date(client.lastVideoAt).toLocaleString() : 'Never'}
+`.trim();
+
+    const actionRow = [
+      Markup.button.callback('Message User', `admin_reply_${client.id}`),
+      Markup.button.callback('Grant 1d VIP', `admin_grant1d_${client.id}`)
+    ];
+    const modRow = client.isBanned
+      ? [Markup.button.callback('Unban User', `admin_unban_${client.id}`)]
+      : [Markup.button.callback('Ban User', `admin_ban_${client.id}`)];
+
+    await ctx.reply(profileMsg, {
+      parse_mode: 'HTML',
+      ...Markup.inlineKeyboard([actionRow, modRow])
+    });
+  };
+
+  bot.command(['user', 'client', 'profile'], async (ctx) => {
+    const arg = ctx.message.text.replace(/^\/(user|client|profile)(@\w+)?\s*/i, '').trim();
+    if (!arg) {
+      // No argument: show the caller's own profile!
+      return showUserStats(ctx);
+    }
+    if (!isAdmin(ctx)) {
+      return showUserStats(ctx);
+    }
+    return showClientProfile(ctx, arg);
+  });
+
+  bot.action(/^admin_profile_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    await ctx.answerCbQuery();
+    await showClientProfile(ctx, ctx.match[1]);
+  });
+
+  bot.action(/^admin_grant1d_(\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    const targetId = ctx.match[1];
+    const sub = activateSubscription(targetId, {
+      plan: '1_day_gift',
+      durationMs: 24 * 60 * 60 * 1000,
+      starsPaid: 0,
+      chargeId: `admin_gift_${targetId}_${Date.now()}`
+    });
+    if (!sub) {
+      return ctx.answerCbQuery('Client not found');
+    }
+    await ctx.answerCbQuery('Granted 1-day VIP!');
+    await ctx.reply(`Granted <b>1 day VIP</b> to <code>${targetId}</code>. Expires: ${new Date(sub.expiresAt).toLocaleString()}`, { parse_mode: 'HTML' });
+    await bot.telegram.sendMessage(
+      targetId,
+      `<b>Premium Pass Activated</b>\n\nAn administrator has granted you a <b>1-Day Premium Pass</b>.\nValid until: ${new Date(sub.expiresAt).toLocaleString()}`,
+      {
+        parse_mode: 'HTML',
+        ...Markup.inlineKeyboard([[Markup.button.callback('Watch Video', 'action_random_video')]])
+      }
+    ).catch(() => {});
+  });
+
+  // Live Firestore Settings UI (NO restart needed!)
+  const showLiveSettings = async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply('Admin only.');
+    const s = getBotSettings();
+    const msg = `
+<b>Live Firestore Settings (No Restart Required)</b>
+
+• <b>adminChatId:</b> <code>${escapeHtml(s.adminChatId || 'Not set')}</code>
+• <b>channelId:</b> <code>${escapeHtml(s.channelId || 'Not set')}</code>
+• <b>stars1DayPrice:</b> <code>${s.stars1DayPrice}</code> XTR
+• <b>freeVideosLimit:</b> <code>${s.freeVideosLimit}</code> / 24h
+• <b>autoSendOnStart:</b> <code>${s.autoSendOnStart}</code>
+• <b>protectFreeVideos:</b> <code>${s.protectFreeVideos}</code>
+• <b>rateLimitSeconds:</b> <code>${s.rateLimitSeconds}</code>s
+• <b>expiryRemindersEnabled:</b> <code>${s.expiryRemindersEnabled}</code>
+
+<b>Update instantly:</b>
+<code>/set stars1DayPrice 20</code>
+<code>/set freeVideosLimit 3</code>
+<code>/set autoSendOnStart false</code>
+<code>/set rateLimitSeconds 5</code>
+<code>/set channelId -1003865751619</code>
+
+<i>You can also edit these directly in Firebase Console under <code>settings/bot</code> — changes apply live.</i>
+`.trim();
+
+    await ctx.reply(msg, { parse_mode: 'HTML' });
+  };
+
+  bot.command(['settings', 'config'], showLiveSettings);
+  bot.action('admin_settings', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    await ctx.answerCbQuery();
+    await showLiveSettings(ctx);
+  });
+
+  bot.command('set', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply('Admin only.');
+    const parts = ctx.message.text.split(' ').filter(Boolean);
+    const key = parts[1];
+    const value = parts.slice(2).join(' ');
+
+    const allowedKeys = [
+      'adminChatId',
+      'channelId',
+      'autoSendOnStart',
+      'stars1DayPrice',
+      'freeVideosLimit',
+      'protectFreeVideos',
+      'rateLimitSeconds',
+      'expiryRemindersEnabled'
+    ];
+
+    if (!key || value === '' || !allowedKeys.includes(key)) {
+      return ctx.reply(
+        `Usage: <code>/set &lt;key&gt; &lt;value&gt;</code>\n` +
+        `Allowed keys: <code>${allowedKeys.join(', ')}</code>`,
+        { parse_mode: 'HTML' }
+      );
+    }
+
+    const updated = updateBotSettings({ [key]: value });
+    return ctx.reply(
+      `Updated <b>${escapeHtml(key)}</b> to <code>${escapeHtml(String(updated[key]))}</code> in Firestore.\nApplied immediately — no restart needed.`,
+      { parse_mode: 'HTML' }
+    );
+  });
+
+  // Admin list clients (sorted by most recently seen, clickable profile buttons)
   bot.action('admin_list_clients', async (ctx) => {
     if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
     await ctx.answerCbQuery();
@@ -1593,18 +1871,37 @@ ${escapeHtml(userMessageText || '(Media attached)')}
     if (clients.length === 0) return ctx.reply('No registered clients yet.');
 
     const now = Date.now();
-    let text = `📋 <b>Clients (${clients.length}):</b>\n\n`;
-    clients.slice(0, 30).forEach((c, i) => {
+    let text = `<b>Clients (${clients.length})</b>\n\n`;
+    const profileButtons = [];
+    let row = [];
+
+    clients.slice(0, 20).forEach((c, i) => {
       const isVip = c.subscription?.expiresAt && new Date(c.subscription.expiresAt).getTime() > now;
-      const badge = isVip ? '⭐ VIP' : '🆓 Free';
+      const tag = c.isBanned ? '[BAN]' : (isVip ? '[VIP]' : '[FREE]');
       const safeName = escapeHtml(c.firstName || 'User');
       const safeUser = c.username ? ` (${escapeHtml(c.username)})` : '';
-      text += `${i + 1}. ${badge} <b>${safeName}</b>${safeUser} - ID: <code>${c.id}</code> (Videos: ${c.videosReceived || 0})\n`;
+      text += `${i + 1}. ${tag} <b>${safeName}</b>${safeUser} — <code>${c.id}</code> (Videos: ${c.videosReceived || 0})\n`;
+
+      if (i < 8) {
+        const label = `${(c.firstName || String(c.id)).slice(0, 12)} Profile`;
+        row.push(Markup.button.callback(label, `admin_profile_${c.id}`));
+        if (row.length === 2) {
+          profileButtons.push(row);
+          row = [];
+        }
+      }
     });
-    if (clients.length > 30) {
-      text += `\n<i>...and ${clients.length - 30} more clients.</i>`;
+    if (row.length > 0) profileButtons.push(row);
+
+    if (clients.length > 20) {
+      text += `\n<i>...and ${clients.length - 20} more clients.</i>`;
     }
-    await ctx.reply(text, { parse_mode: 'HTML' });
+    text += `\n\n<i>Send <code>/user &lt;@username or user_id&gt;</code> to view full profile &amp; actions.</i>`;
+
+    await ctx.reply(text, {
+      parse_mode: 'HTML',
+      ...(profileButtons.length > 0 ? Markup.inlineKeyboard(profileButtons) : {})
+    });
   });
 
   bot.action('admin_sync_db', async (ctx) => {
@@ -1634,50 +1931,64 @@ ${escapeHtml(userMessageText || '(Media attached)')}
   // ADMIN CHANNEL MANAGEMENT
   // ==========================================
 
-  // List joined channels & groups for admin with interactive buttons
+  // List joined channels & groups (excludes private DMs) with direct access, post & management controls
   const showJoinedChannels = async (ctx) => {
-    if (!isAdmin(ctx)) return ctx.reply('⛔ Admin only.');
+    if (!isAdmin(ctx)) return ctx.reply('Admin only.');
 
-    const channels = getChannels();
+    const channels = getChannels()
+      .filter(c => c.type !== 'private')
+      .sort((a, b) => {
+        const rank = { active: 0, pending: 1, disconnected: 2, left: 3 };
+        return (rank[a.status] ?? 4) - (rank[b.status] ?? 4);
+      });
+
     if (channels.length === 0) {
-      return ctx.reply('📡 <b>No channels or groups registered yet.</b>\n\nAdd the bot to your channel as Admin and use /connect_channel to connect it.', { parse_mode: 'HTML' });
+      return ctx.reply('<b>No channels or groups registered yet.</b>\n\nAdd the bot to your channel or group as Admin, then use /channels to connect it.', { parse_mode: 'HTML' });
     }
 
-    let text = `📡 <b>Joined Channels & Groups (${channels.length})</b>\n\n`;
+    let text = `<b>Connected Channels &amp; Groups (${channels.length})</b>\n\n`;
     const inlineButtons = [];
 
-    channels.forEach((c, index) => {
+    channels.slice(0, 15).forEach((c, index) => {
       const isApproved = c.status === 'active';
-      const statusIcon = isApproved ? '🟢 Connected (Active)' : (c.status === 'pending' ? '⏳ Pending Approval' : '⚪ Disconnected');
+      const statusLabel = isApproved ? 'Connected (Active)' : (c.status === 'pending' ? 'Pending Approval' : (c.status === 'left' ? 'Left / Removed' : 'Disconnected'));
       const usernameText = c.username ? `@${c.username.replace(/^@/, '')}` : 'Private';
+      const membersText = c.memberCount ? ` | Members: ${c.memberCount}` : '';
+      const openUrl = c.username
+        ? `https://t.me/${c.username.replace(/^@/, '')}`
+        : (c.inviteLink || null);
 
       text += `${index + 1}. <b>${escapeHtml(c.title)}</b> [<code>${c.type || 'channel'}</code>]\n`;
-      text += `   • <b>ID:</b> <code>${c.id}</code>\n`;
-      text += `   • <b>Username:</b> ${usernameText}\n`;
-      text += `   • <b>Status:</b> ${statusIcon}\n`;
-      text += `   • <b>Catalog Videos:</b> ${c.videosCount || 0}\n`;
-      text += `   • <b>Added:</b> ${c.addedAt ? new Date(c.addedAt).toLocaleDateString() : 'N/A'}\n\n`;
+      text += `   • <b>ID:</b> <code>${c.id}</code> | ${usernameText}${membersText}\n`;
+      text += `   • <b>Status:</b> ${statusLabel} | Videos: ${c.videosCount || 0}\n`;
+      if (openUrl) text += `   • <b>Link:</b> ${openUrl}\n`;
+      text += `\n`;
 
-      const btnRow = [];
       const shortTitle = (c.title || 'Chat').slice(0, 12);
-      if (!isApproved) {
-        btnRow.push(Markup.button.callback(`✅ Connect: ${shortTitle}`, `admin_connect_channel_${c.id}`));
-      } else {
-        btnRow.push(Markup.button.callback(`⏸️ Disconnect: ${shortTitle}`, `admin_disconnect_channel_${c.id}`));
+      const row = [];
+      if (openUrl) {
+        row.push(Markup.button.url(`Open`, openUrl));
       }
-      btnRow.push(Markup.button.callback(`🚪 Leave`, `admin_leave_channel_${c.id}`));
-      inlineButtons.push(btnRow);
+      if (isApproved) {
+        row.push(Markup.button.callback(`Post Here`, `admin_post_to_chat_${c.id}`));
+        row.push(Markup.button.callback(`Disconnect`, `admin_disconnect_channel_${c.id}`));
+      } else if (c.status !== 'left') {
+        row.push(Markup.button.callback(`Connect: ${shortTitle}`, `admin_connect_channel_${c.id}`));
+        row.push(Markup.button.callback(`Leave`, `admin_leave_channel_${c.id}`));
+      }
+      if (row.length > 0) inlineButtons.push(row);
     });
 
-    text += `⚙️ <b>Admin Commands:</b>\n` +
-      `• <code>/connect_channel &lt;id&gt;</code> - Connect & allow\n` +
-      `• <code>/disconnect_channel &lt;id&gt;</code> - Disconnect\n` +
-      `• <code>/leave_channel &lt;id&gt;</code> - Force bot to leave chat`;
+    text += `<b>Commands:</b> <code>/connect_channel &lt;id&gt;</code> • <code>/disconnect_channel &lt;id&gt;</code> • <code>/leave_channel &lt;id&gt;</code>`;
 
-    inlineButtons.push([Markup.button.callback('🔄 Refresh Channel List', 'admin_list_channels')]);
+    inlineButtons.push([
+      Markup.button.callback('Refresh Live Info', 'admin_sync_channels_meta'),
+      Markup.button.callback('Broadcast to All Chats', 'admin_prompt_bcast_message')
+    ]);
 
     await ctx.reply(text, {
       parse_mode: 'HTML',
+      disable_web_page_preview: true,
       ...Markup.inlineKeyboard(inlineButtons)
     });
   };
@@ -1688,6 +1999,43 @@ ${escapeHtml(userMessageText || '(Media attached)')}
     if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
     await ctx.answerCbQuery();
     await showJoinedChannels(ctx);
+  });
+
+  bot.action('admin_sync_channels_meta', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    await ctx.answerCbQuery('Refreshing live chat info...');
+    const chats = getChannels().filter(c => c.type !== 'private' && c.status !== 'left');
+    for (const ch of chats) {
+      try {
+        const info = await bot.telegram.getChat(ch.id);
+        let memberCount = ch.memberCount ?? null;
+        try {
+          memberCount = await bot.telegram.getChatMemberCount(ch.id);
+        } catch {}
+        let inviteLink = ch.inviteLink || info.invite_link || null;
+        if (!info.username && !inviteLink) {
+          try {
+            inviteLink = await bot.telegram.exportChatInviteLink(ch.id);
+          } catch {}
+        }
+        updateChannelMetadata(ch.id, {
+          title: info.title || ch.title,
+          username: info.username ? `@${info.username}` : '',
+          type: info.type || ch.type,
+          memberCount,
+          inviteLink
+        });
+      } catch (err) {
+        console.warn(`[ChannelMeta] Failed refreshing ${ch.id}:`, err.message);
+      }
+    }
+    await showJoinedChannels(ctx);
+  });
+
+  bot.action(/^admin_post_to_chat_(-?\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    await ctx.answerCbQuery();
+    await promptAdminBroadcastMessage(ctx, ctx.match[1]);
   });
 
   bot.action(/^admin_connect_channel_(-?\d+)$/, async (ctx) => {

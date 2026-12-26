@@ -3,7 +3,9 @@ import {
   getClients,
   getBotSettings,
   markExpiryReminderSent,
-  deactivateClient
+  deactivateClient,
+  getStarsPrice,
+  getAdminChatId
 } from './storage.js';
 
 const TWO_HOURS_MS = 2 * 60 * 60 * 1000;
@@ -22,8 +24,8 @@ export async function runExpiryReminderCheck(bot, options = {}) {
   }
 
   const now = options.nowMs || Date.now();
-  const starsPrice = parseInt(process.env.STARS_1DAY_PRICE || '50', 10);
-  const adminId = process.env.ADMIN_CHAT_ID ? String(process.env.ADMIN_CHAT_ID) : null;
+  const starsPrice = getStarsPrice();
+  const adminId = getAdminChatId();
   const clients = getClients(true);
 
   let soonSent = 0;
