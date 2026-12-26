@@ -339,7 +339,7 @@ export function createBot(token) {
 
     const accountStatus = subStatus.isSubscribed
       ? `<b>Premium Active</b> (${subStatus.isAdmin ? 'Admin Access' : `${subStatus.remainingHours}h remaining`})`
-      : `<b>Free Plan</b> (${freeLimit} free preview per 24 hours)`;
+      : `<b>Free Plan</b> (${freeLimit} free video${freeLimit === 1 ? '' : 's'} per 24 hours)`;
 
     const welcomeMsg = subStatus.isSubscribed
       ? `
@@ -427,6 +427,7 @@ Tap <b>Watch Video</b> below to claim your free preview, or unlock <b>Premium</b
         return ctx.reply('Your account has been restricted by the administrator.');
       }
 
+      const freeLimit = getFreeVideosLimit();
       const waitText = access.remainingWaitMs > 0
         ? formatWaitTime(access.remainingWaitMs)
         : '24h';
@@ -434,7 +435,7 @@ Tap <b>Watch Video</b> below to claim your free preview, or unlock <b>Premium</b
       const paywallMsg = `
 <b>Daily Free Limit Reached</b>
 
-You have used your free video preview for this 24-hour window.
+You have used all <b>${freeLimit}</b> free video${freeLimit === 1 ? '' : 's'} for this 24-hour window.
 
 <b>How to continue:</b>
 • <b>Option 1 — Buy Premium (${starsPrice} Telegram Stars):</b> Get instant unlimited videos for 24 hours, plus permission to save and forward any video.
