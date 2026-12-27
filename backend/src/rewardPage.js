@@ -21,6 +21,10 @@ export function renderRewardPage(settings = {}) {
   const providerLabel = safeConfig.adProvider === 'adsgram'
     ? 'ADSGRAM'
     : (safeConfig.adProvider === 'monetag' ? 'MONETAG' : 'TEST MODE');
+  const safeZoneId = safeConfig.adBlockId.replace(/[^a-zA-Z0-9_]/g, '');
+  const headSdkTag = (safeConfig.adProvider === 'monetag' && safeZoneId)
+    ? `<script src="https://libtl.com/sdk.js" data-zone="${safeZoneId}" data-sdk="show_${safeZoneId}"></script>`
+    : '';
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -29,6 +33,7 @@ export function renderRewardPage(settings = {}) {
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>TellMan Free Video Rewards</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  ${headSdkTag}
   <style>
     :root {
       --bg: var(--tg-theme-bg-color, #0b1120);
@@ -490,13 +495,28 @@ export function renderRewardPage(settings = {}) {
       await adController.show();
     }
 
+    function waitForGlobalFn(fnName, timeoutMs = 6000) {
+      return new Promise((resolve, reject) => {
+        if (typeof window[fnName] === 'function') return resolve(window[fnName]);
+        const started = Date.now();
+        const timer = setInterval(() => {
+          if (typeof window[fnName] === 'function') {
+            clearInterval(timer);
+            resolve(window[fnName]);
+          } else if (Date.now() - started >= timeoutMs) {
+            clearInterval(timer);
+            reject(new Error('Monetag SDK did not initialize. Disable ad blockers/VPN and try again.'));
+          }
+        }, 100);
+      });
+    }
+
     async function runMonetag(zoneId) {
-      const fnName = 'show_' + String(zoneId).replace(/[^a-zA-Z0-9_]/g, '');
-      await loadScriptOnce('//libtl.com/sdk.js', { 'data-zone': String(zoneId), 'data-sdk': fnName });
-      if (typeof window[fnName] !== 'function') {
-        throw new Error('Monetag SDK did not initialize.');
-      }
-      await window[fnName]();
+      const safeId = String(zoneId).replace(/[^a-zA-Z0-9_]/g, '');
+      const fnName = 'show_' + safeId;
+      await loadScriptOnce('https://libtl.com/sdk.js', { 'data-zone': safeId, 'data-sdk': fnName });
+      const showFn = await waitForGlobalFn(fnName, 6000);
+      await showFn();
     }
 
     async function claimReward(sessionId) {

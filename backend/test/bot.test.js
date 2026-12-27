@@ -636,6 +636,7 @@ const adsgramHtml = renderRewardPage({ adProvider: 'adsgram', adBlockId: '9999' 
 assert.ok(adsgramHtml.includes('ADSGRAM'), 'Adsgram badge must appear');
 const monetagHtml = renderRewardPage({ adProvider: 'monetag', adBlockId: '8888' });
 assert.ok(monetagHtml.includes('MONETAG'), 'Monetag badge must appear');
+assert.ok(monetagHtml.includes('data-zone="8888" data-sdk="show_8888"'), 'Monetag SDK head tag must match zone ID');
 console.log('✅ Test 31 Passed: Mini App /reward page renders test, adsgram, and monetag modes');
 
 updateBotSettings(prevSettingsSnapshot);
