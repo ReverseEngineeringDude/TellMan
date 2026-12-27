@@ -27,8 +27,17 @@ function getEnvFallbackSettings() {
     stars1DayPrice: Number.isNaN(parsedPrice) ? 50 : parsedPrice,
     freeVideosLimit: Number.isNaN(parsedFree) ? 1 : parsedFree,
     protectFreeVideos: process.env.PROTECT_FREE_VIDEOS !== 'false',
-    rateLimitSeconds: Number.isNaN(parsedRate) ? 3 : parsedRate,
-    expiryRemindersEnabled: process.env.EXPIRY_REMINDERS_ENABLED !== 'false'
+    rateLimitSeconds: parseInt(process.env.RATE_LIMIT_SECONDS || '3', 10),
+    expiryRemindersEnabled: process.env.EXPIRY_REMINDERS_ENABLED !== 'false',
+    // Rewarded Ads Mini App settings (Testing Phase defaults)
+    adsEnabled: process.env.ADS_ENABLED !== 'false',
+    adProvider: (process.env.AD_PROVIDER || 'test').trim().toLowerCase(),
+    adBlockId: (process.env.AD_BLOCK_ID || '').trim(),
+    bonusVideosPerAd: parseInt(process.env.BONUS_VIDEOS_PER_AD || '2', 10),
+    maxAdRewardsPerDay: parseInt(process.env.MAX_AD_REWARDS_PER_DAY || '5', 10),
+    adCooldownSeconds: parseInt(process.env.AD_COOLDOWN_SECONDS || '30', 10),
+    adTestDurationSeconds: parseInt(process.env.AD_TEST_DURATION_SECONDS || '5', 10),
+    miniAppUrl: (process.env.MINI_APP_URL || process.env.PUBLIC_URL || 'https://tellman.onrender.com').trim().replace(/\/+$/, '')
   };
 }
 
@@ -39,6 +48,12 @@ function normalizeSettings(raw = {}) {
   const freeNum = parseInt(merged.freeVideosLimit, 10);
   const priceNum = parseInt(merged.stars1DayPrice, 10);
   const rateNum = parseInt(merged.rateLimitSeconds, 10);
+  const bonusNum = parseInt(merged.bonusVideosPerAd, 10);
+  const maxAdsNum = parseInt(merged.maxAdRewardsPerDay, 10);
+  const adCooldownNum = parseInt(merged.adCooldownSeconds, 10);
+  const adDurationNum = parseInt(merged.adTestDurationSeconds, 10);
+  const rawProvider = String(merged.adProvider || 'test').trim().toLowerCase();
+  const validProvider = ['test', 'adsgram', 'monetag'].includes(rawProvider) ? rawProvider : 'test';
 
   return {
     ...merged,
@@ -49,7 +64,15 @@ function normalizeSettings(raw = {}) {
     freeVideosLimit: Number.isNaN(freeNum) ? 1 : Math.max(0, freeNum),
     protectFreeVideos: !(merged.protectFreeVideos === false || merged.protectFreeVideos === 'false'),
     rateLimitSeconds: Number.isNaN(rateNum) ? 3 : Math.max(0, rateNum),
-    expiryRemindersEnabled: !(merged.expiryRemindersEnabled === false || merged.expiryRemindersEnabled === 'false')
+    expiryRemindersEnabled: !(merged.expiryRemindersEnabled === false || merged.expiryRemindersEnabled === 'false'),
+    adsEnabled: !(merged.adsEnabled === false || merged.adsEnabled === 'false'),
+    adProvider: validProvider,
+    adBlockId: merged.adBlockId !== undefined && merged.adBlockId !== null ? String(merged.adBlockId).trim() : '',
+    bonusVideosPerAd: Number.isNaN(bonusNum) ? 2 : Math.max(1, bonusNum),
+    maxAdRewardsPerDay: Number.isNaN(maxAdsNum) ? 5 : Math.max(0, maxAdsNum),
+    adCooldownSeconds: Number.isNaN(adCooldownNum) ? 30 : Math.max(0, adCooldownNum),
+    adTestDurationSeconds: Number.isNaN(adDurationNum) ? 5 : Math.min(60, Math.max(3, adDurationNum)),
+    miniAppUrl: String(merged.miniAppUrl || 'https://tellman.onrender.com').trim().replace(/\/+$/, '')
   };
 }
 
@@ -117,6 +140,43 @@ function pickLaterDate(a, b) {
   if (!a) return b || null;
   if (!b) return a;
   return new Date(a).getTime() >= new Date(b).getTime() ? a : b;
+}
+
+/**
+ * Atomically merge ad-reward bonus balance & daily counters by updatedAt timestamp
+ */
+function mergeAdRewardState(remote = {}, local = {}) {
+  const remoteMs = remote.adRewardUpdatedAt ? new Date(remote.adRewardUpdatedAt).getTime() : 0;
+  const localMs = local.adRewardUpdatedAt ? new Date(local.adRewardUpdatedAt).getTime() : 0;
+
+  if (localMs > remoteMs) {
+    return {
+      bonusVideos: Math.max(0, Number(local.bonusVideos) || 0),
+      adRewardsToday: Math.max(0, Number(local.adRewardsToday) || 0),
+      adRewardWindowStart: local.adRewardWindowStart || null,
+      lastAdRewardAt: local.lastAdRewardAt || null,
+      totalAdRewardsEarned: Math.max(Number(remote.totalAdRewardsEarned) || 0, Number(local.totalAdRewardsEarned) || 0),
+      adRewardUpdatedAt: local.adRewardUpdatedAt
+    };
+  }
+  if (remoteMs > localMs) {
+    return {
+      bonusVideos: Math.max(0, Number(remote.bonusVideos) || 0),
+      adRewardsToday: Math.max(0, Number(remote.adRewardsToday) || 0),
+      adRewardWindowStart: remote.adRewardWindowStart || null,
+      lastAdRewardAt: remote.lastAdRewardAt || null,
+      totalAdRewardsEarned: Math.max(Number(remote.totalAdRewardsEarned) || 0, Number(local.totalAdRewardsEarned) || 0),
+      adRewardUpdatedAt: remote.adRewardUpdatedAt
+    };
+  }
+  return {
+    bonusVideos: Math.max(Number(remote.bonusVideos) || 0, Number(local.bonusVideos) || 0),
+    adRewardsToday: Math.max(Number(remote.adRewardsToday) || 0, Number(local.adRewardsToday) || 0),
+    adRewardWindowStart: remote.adRewardWindowStart || local.adRewardWindowStart || null,
+    lastAdRewardAt: pickLaterDate(remote.lastAdRewardAt, local.lastAdRewardAt),
+    totalAdRewardsEarned: Math.max(Number(remote.totalAdRewardsEarned) || 0, Number(local.totalAdRewardsEarned) || 0),
+    adRewardUpdatedAt: pickLaterDate(remote.adRewardUpdatedAt, local.adRewardUpdatedAt)
+  };
 }
 
 /**
@@ -241,6 +301,7 @@ export async function loadClientsFromFirestore() {
       const local = localClients[doc.id] || {};
 
       const freeTrial = mergeFreeTrialState(remote, local);
+      const adState = mergeAdRewardState(remote, local);
       localClients[doc.id] = {
         ...local,
         ...remote,
@@ -261,6 +322,12 @@ export async function loadClientsFromFirestore() {
         freeTrialWindowStart: freeTrial.freeTrialWindowStart,
         freeTrialUpdatedAt: freeTrial.freeTrialUpdatedAt,
         freeVideosUsed: freeTrial.freeVideosUsed,
+        bonusVideos: adState.bonusVideos,
+        adRewardsToday: adState.adRewardsToday,
+        adRewardWindowStart: adState.adRewardWindowStart,
+        lastAdRewardAt: adState.lastAdRewardAt,
+        totalAdRewardsEarned: adState.totalAdRewardsEarned,
+        adRewardUpdatedAt: adState.adRewardUpdatedAt,
         subscription: pickBestSubscription(remote.subscription, local.subscription),
         videosReceived: Math.max(remote.videosReceived || 0, local.videosReceived || 0),
         seenVideos: Array.from(new Set([...(remote.seenVideos || []), ...(local.seenVideos || [])]))
@@ -298,6 +365,7 @@ export async function loadStatsFromFirestore() {
     const merged = {
       videosSent: Math.max(remote.videosSent || 0, local.videosSent || 0, clientVideosSum),
       broadcastsSent: Math.max(remote.broadcastsSent || 0, local.broadcastsSent || 0),
+      totalAdRewards: Math.max(remote.totalAdRewards || 0, local.totalAdRewards || 0),
       totalClients: clients.length,
       lastSentAt: pickLaterDate(remote.lastSentAt, local.lastSentAt)
     };
@@ -833,6 +901,7 @@ export async function getSubscriptionStatusAsync(chatId) {
         const local = clients[String(chatId)] || {};
 
         const freeTrial = mergeFreeTrialState(data, local);
+        const adState = mergeAdRewardState(data, local);
         clients[String(chatId)] = {
           ...local,
           ...data,
@@ -840,6 +909,12 @@ export async function getSubscriptionStatusAsync(chatId) {
           freeTrialWindowStart: freeTrial.freeTrialWindowStart,
           freeTrialUpdatedAt: freeTrial.freeTrialUpdatedAt,
           freeVideosUsed: freeTrial.freeVideosUsed,
+          bonusVideos: adState.bonusVideos,
+          adRewardsToday: adState.adRewardsToday,
+          adRewardWindowStart: adState.adRewardWindowStart,
+          lastAdRewardAt: adState.lastAdRewardAt,
+          totalAdRewardsEarned: adState.totalAdRewardsEarned,
+          adRewardUpdatedAt: adState.adRewardUpdatedAt,
           subscription: pickBestSubscription(data.subscription, local.subscription),
           videosReceived: Math.max(data.videosReceived || 0, local.videosReceived || 0),
           seenVideos: Array.from(new Set([...(data.seenVideos || []), ...(local.seenVideos || [])]))
@@ -877,23 +952,29 @@ const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
  */
 function evaluateFreeTrialAccess(chatId, status, nowMs = Date.now()) {
   const freeLimit = getFreeVideosLimit();
+  const clients = readJsonFile(CLIENTS_FILE, {});
+  const idStr = String(chatId);
+  const client = clients[idStr];
+  const bonusBalance = Math.max(0, Number(client?.bonusVideos) || 0);
+
   if (freeLimit <= 0) {
+    if (bonusBalance > 0) {
+      return { allowed: true, reason: 'ad_bonus', remainingBonus: bonusBalance, status };
+    }
     return {
       allowed: false,
       reason: 'subscription_required',
       remainingWaitMs: 0,
       resetAt: null,
+      adStatus: getAdRewardStatus(chatId, nowMs),
       status
     };
   }
 
-  const clients = readJsonFile(CLIENTS_FILE, {});
-  const idStr = String(chatId);
-  const client = clients[idStr];
   const used = client?.freeVideosUsed || 0;
 
   if (used < freeLimit) {
-    return { allowed: true, reason: 'free_trial', remainingFree: freeLimit - used, status };
+    return { allowed: true, reason: 'free_trial', remainingFree: freeLimit - used, remainingBonus: bonusBalance, status };
   }
 
   const windowStart = client?.freeTrialWindowStart || client?.lastVideoAt || client?.firstSeen;
@@ -915,7 +996,19 @@ function evaluateFreeTrialAccess(chatId, status, nowMs = Date.now()) {
         freeTrialUpdatedAt: client.freeTrialUpdatedAt
       });
     }
-    return { allowed: true, reason: 'free_trial', remainingFree: freeLimit, refreshed: true, syncPromise, status };
+    return { allowed: true, reason: 'free_trial', remainingFree: freeLimit, remainingBonus: bonusBalance, refreshed: true, syncPromise, status };
+  }
+
+  // Daily free videos exhausted — allow spending earned ad-reward bonus videos!
+  if (bonusBalance > 0) {
+    return {
+      allowed: true,
+      reason: 'ad_bonus',
+      remainingBonus: bonusBalance,
+      remainingWaitMs: Math.max(0, resetAtMs - nowMs),
+      resetAt: new Date(resetAtMs).toISOString(),
+      status
+    };
   }
 
   return {
@@ -923,8 +1016,129 @@ function evaluateFreeTrialAccess(chatId, status, nowMs = Date.now()) {
     reason: 'subscription_required',
     remainingWaitMs: Math.max(0, resetAtMs - nowMs),
     resetAt: new Date(resetAtMs).toISOString(),
+    adStatus: getAdRewardStatus(chatId, nowMs),
     status
   };
+}
+
+/**
+ * Compute current ad-reward eligibility, daily cap, cooldown, and bonus balance for a user
+ */
+export function getAdRewardStatus(chatId, nowMs = Date.now()) {
+  const settings = getBotSettings();
+  const client = getClient(chatId) || {};
+  const bonusVideos = Math.max(0, Number(client.bonusVideos) || 0);
+  const maxPerDay = Math.max(0, Number(settings.maxAdRewardsPerDay) || 0);
+  const cooldownSec = Math.max(0, Number(settings.adCooldownSeconds) || 0);
+
+  let usedToday = Math.max(0, Number(client.adRewardsToday) || 0);
+  const winStart = client.adRewardWindowStart ? new Date(client.adRewardWindowStart).getTime() : 0;
+  if (!winStart || (nowMs - winStart) >= TWENTY_FOUR_HOURS_MS) {
+    usedToday = 0;
+  }
+
+  const lastAt = client.lastAdRewardAt ? new Date(client.lastAdRewardAt).getTime() : 0;
+  const cooldownRemainingMs = lastAt ? Math.max(0, (lastAt + cooldownSec * 1000) - nowMs) : 0;
+  const remainingToday = Math.max(0, maxPerDay - usedToday);
+
+  return {
+    enabled: Boolean(settings.adsEnabled),
+    provider: settings.adProvider || 'test',
+    bonusVideosPerAd: settings.bonusVideosPerAd || 2,
+    bonusVideos,
+    usedToday,
+    maxPerDay,
+    remainingToday,
+    cooldownRemainingSeconds: Math.ceil(cooldownRemainingMs / 1000),
+    canWatch: Boolean(settings.adsEnabled) && remainingToday > 0 && cooldownRemainingMs === 0 && !client.isBanned,
+    miniAppUrl: settings.miniAppUrl || 'https://tellman.onrender.com'
+  };
+}
+
+/**
+ * Grant bonus videos after a verified rewarded ad completion
+ */
+export function grantAdRewardBonus(chatId, bonusCount = null, nowMs = Date.now()) {
+  const settings = getBotSettings();
+  const award = bonusCount !== null ? Math.max(1, Number(bonusCount)) : settings.bonusVideosPerAd;
+  const clients = readJsonFile(CLIENTS_FILE, {});
+  const idStr = String(chatId);
+  const nowIso = new Date(nowMs).toISOString();
+
+  if (!clients[idStr]) {
+    clients[idStr] = {
+      id: Number(chatId) || chatId,
+      firstName: '',
+      lastName: '',
+      username: '',
+      isActive: true,
+      firstSeen: nowIso,
+      lastSeen: nowIso,
+      videosReceived: 0,
+      seenVideos: [],
+      subscription: null,
+      freeVideosUsed: 0
+    };
+  }
+
+  const c = clients[idStr];
+  const prevWin = c.adRewardWindowStart ? new Date(c.adRewardWindowStart).getTime() : 0;
+  if (!prevWin || (nowMs - prevWin) >= TWENTY_FOUR_HOURS_MS) {
+    c.adRewardWindowStart = nowIso;
+    c.adRewardsToday = 0;
+  }
+
+  c.adRewardsToday = (Number(c.adRewardsToday) || 0) + 1;
+  c.bonusVideos = (Number(c.bonusVideos) || 0) + award;
+  c.totalAdRewardsEarned = (Number(c.totalAdRewardsEarned) || 0) + 1;
+  c.lastAdRewardAt = nowIso;
+  c.adRewardUpdatedAt = nowIso;
+  writeJsonFile(CLIENTS_FILE, clients);
+
+  const syncPromise = syncClientToFirestore({
+    id: c.id,
+    bonusVideos: c.bonusVideos,
+    adRewardsToday: c.adRewardsToday,
+    adRewardWindowStart: c.adRewardWindowStart,
+    lastAdRewardAt: c.lastAdRewardAt,
+    totalAdRewardsEarned: c.totalAdRewardsEarned,
+    adRewardUpdatedAt: c.adRewardUpdatedAt
+  });
+
+  const stats = readJsonFile(STATS_FILE, { videosSent: 0, broadcastsSent: 0 });
+  stats.totalAdRewards = (stats.totalAdRewards || 0) + 1;
+  writeJsonFile(STATS_FILE, stats);
+  syncStatsToFirestore(stats);
+
+  return {
+    awarded: award,
+    bonusVideos: c.bonusVideos,
+    adRewardsToday: c.adRewardsToday,
+    remainingToday: Math.max(0, settings.maxAdRewardsPerDay - c.adRewardsToday),
+    syncPromise
+  };
+}
+
+/**
+ * Consume 1 ad-earned bonus video after successful delivery
+ */
+export function consumeBonusVideo(chatId, nowMs = Date.now()) {
+  const clients = readJsonFile(CLIENTS_FILE, {});
+  const idStr = String(chatId);
+  if (!clients[idStr]) return Promise.resolve(false);
+
+  const current = Math.max(0, Number(clients[idStr].bonusVideos) || 0);
+  if (current <= 0) return Promise.resolve(false);
+
+  clients[idStr].bonusVideos = current - 1;
+  clients[idStr].adRewardUpdatedAt = new Date(nowMs).toISOString();
+  writeJsonFile(CLIENTS_FILE, clients);
+
+  return syncClientToFirestore({
+    id: clients[idStr].id,
+    bonusVideos: clients[idStr].bonusVideos,
+    adRewardUpdatedAt: clients[idStr].adRewardUpdatedAt
+  });
 }
 
 /**
@@ -1124,6 +1338,7 @@ export function getStats() {
     inactiveClients: clients.length - activeClients.length,
     totalVideosSent: stats.videosSent || 0,
     broadcastsCount: stats.broadcastsSent || 0,
+    totalAdRewards: stats.totalAdRewards || 0,
     lastSentAt: stats.lastSentAt || null,
     isFirestoreActive: isFirestoreEnabled()
   };

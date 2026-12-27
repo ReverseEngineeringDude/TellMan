@@ -10,8 +10,17 @@ import {
   updateBotSettings,
   getConfiguredChannelId,
   findClientByIdentifier,
-  getClientPaymentSummary
+  getClientPaymentSummary,
+  getAdRewardStatus,
+  registerClient
 } from './storage.js';
+import { Markup } from 'telegraf';
+import { renderRewardPage } from './rewardPage.js';
+import {
+  verifyTelegramInitData,
+  createAdSession,
+  completeAdSession
+} from './adRewardService.js';
 import { sendVideoToClient, broadcastVideo, getVideoConfig, setVideoConfig } from './videoManager.js';
 import {
   getChannelVideos,
@@ -112,6 +121,83 @@ export function createServer(bot) {
     res.json(getRevenueAnalytics());
   });
 
+  // Telegram Mini App: Rewarded Ads Page (GET /reward)
+  app.get('/reward', (req, res) => {
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(renderRewardPage(getBotSettings()));
+  });
+
+  // Helper to resolve bot token for Telegram initData HMAC verification
+  const getVerificationToken = () => {
+    return bot?.telegram?.token || process.env.TELEGRAM_BOT_TOKEN || process.env.BOT_TOKEN || '';
+  };
+
+  // Rewarded Ads API: Get verified user reward status
+  app.post('/api/ads/status', (req, res) => {
+    const verification = verifyTelegramInitData(req.body?.initData, getVerificationToken());
+    if (!verification.valid) {
+      return res.status(401).json({ ok: false, error: verification.error });
+    }
+    registerClient(verification.user);
+    return res.json({
+      ok: true,
+      user: { id: verification.user.id, firstName: verification.user.first_name || '' },
+      status: getAdRewardStatus(verification.user.id)
+    });
+  });
+
+  // Rewarded Ads API: Start a one-time ad viewing session
+  app.post('/api/ads/start', (req, res) => {
+    const verification = verifyTelegramInitData(req.body?.initData, getVerificationToken());
+    if (!verification.valid) {
+      return res.status(401).json({ ok: false, error: verification.error });
+    }
+    registerClient(verification.user);
+    const session = createAdSession(verification.user.id);
+    if (!session.ok) {
+      return res.status(400).json(session);
+    }
+    return res.json(session);
+  });
+
+  // Rewarded Ads API: Verify completion of ad session and grant bonus videos
+  app.post('/api/ads/complete', async (req, res) => {
+    const verification = verifyTelegramInitData(req.body?.initData, getVerificationToken());
+    if (!verification.valid) {
+      return res.status(401).json({ ok: false, error: verification.error });
+    }
+    const result = completeAdSession(verification.user.id, req.body?.sessionId);
+    if (!result.ok) {
+      return res.status(400).json(result);
+    }
+
+    if (result.syncPromise) {
+      await result.syncPromise.catch(() => {});
+    }
+
+    // Notify user inside Telegram chat with a quick button to watch right away
+    if (bot?.telegram?.sendMessage) {
+      bot.telegram.sendMessage(
+        verification.user.id,
+        `<b>Ad Reward Added</b>\n\n` +
+        `You earned <b>+${result.awarded} bonus video${result.awarded === 1 ? '' : 's'}</b>.\n` +
+        `• <b>Bonus Balance:</b> ${result.bonusVideos} video${result.bonusVideos === 1 ? '' : 's'}\n` +
+        `• <b>Ad Rewards Today:</b> ${result.adRewardsToday} / ${result.status.maxPerDay}\n\n` +
+        `Tap below to watch now:`,
+        {
+          parse_mode: 'HTML',
+          ...Markup.inlineKeyboard([
+            [Markup.button.callback('Watch Video Now', 'action_random_video')]
+          ])
+        }
+      ).catch(() => {});
+    }
+
+    const { syncPromise, ...publicResult } = result;
+    return res.json(publicResult);
+  });
+
   // Get live bot settings (Firestore-backed, hot-reloaded)
   app.get('/api/settings', (req, res) => {
     res.json(getBotSettings());
@@ -127,7 +213,15 @@ export function createServer(bot) {
       'freeVideosLimit',
       'protectFreeVideos',
       'rateLimitSeconds',
-      'expiryRemindersEnabled'
+      'expiryRemindersEnabled',
+      'adsEnabled',
+      'adProvider',
+      'adBlockId',
+      'bonusVideosPerAd',
+      'maxAdRewardsPerDay',
+      'adCooldownSeconds',
+      'adTestDurationSeconds',
+      'miniAppUrl'
     ];
     const patch = {};
     for (const key of allowed) {
