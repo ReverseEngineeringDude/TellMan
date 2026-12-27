@@ -25,7 +25,9 @@ import {
   getAutoSendOnStart,
   getStarsPrice,
   getFreeVideosLimit,
-  getRevenueAnalytics
+  getRevenueAnalytics,
+  getAdRewardStatus,
+  consumeBonusVideo
 } from './storage.js';
 import { getFirestoreStatus } from './firebase.js';
 import { sendVideoToClient, broadcastVideo, getVideoConfig, setVideoConfig } from './videoManager.js';
@@ -372,6 +374,12 @@ Tap <b>Watch Video</b> below to claim your free preview, or unlock <b>Premium</b
 
     if (!subStatus.isSubscribed) {
       inlineButtons.push([Markup.button.callback(`Upgrade to Premium (${starsPrice} Stars)`, 'action_buy_stars_1day')]);
+      const adStatus = getAdRewardStatus(ctx.chat.id);
+      if (ctx.chat.type === 'private' && adStatus.enabled && adStatus.miniAppUrl.startsWith('https://')) {
+        inlineButtons.push([
+          Markup.button.webApp(`Watch Ad (+${adStatus.bonusVideosPerAd} Free Videos)`, `${adStatus.miniAppUrl}/reward`)
+        ]);
+      }
     }
 
     inlineButtons.push([
@@ -431,6 +439,18 @@ Tap <b>Watch Video</b> below to claim your free preview, or unlock <b>Premium</b
       const waitText = access.remainingWaitMs > 0
         ? formatWaitTime(access.remainingWaitMs)
         : '24h';
+      const adStatus = access.adStatus || getAdRewardStatus(ctx.chat.id);
+      const canShowWebApp = ctx.chat.type === 'private' && adStatus.enabled && adStatus.miniAppUrl.startsWith('https://');
+
+      let adLine = '';
+      if (adStatus.enabled) {
+        if (adStatus.remainingToday > 0) {
+          adLine = `\n• <b>Option 2 — Watch a Short Ad:</b> Unlock <b>+${adStatus.bonusVideosPerAd} free bonus videos</b> instantly (${adStatus.remainingToday}/${adStatus.maxPerDay} ad rewards left today).`;
+        } else {
+          adLine = `\n• <b>Option 2 — Daily Ad Limit Reached:</b> Ad rewards refresh in 24 hours.`;
+        }
+      }
+      const waitOptionNum = adStatus.enabled ? 'Option 3' : 'Option 2';
 
       const paywallMsg = `
 <b>Daily Free Limit Reached</b>
@@ -438,21 +458,29 @@ Tap <b>Watch Video</b> below to claim your free preview, or unlock <b>Premium</b
 You have used all <b>${freeLimit}</b> free video${freeLimit === 1 ? '' : 's'} for this 24-hour window.
 
 <b>How to continue:</b>
-• <b>Option 1 — Buy Premium (${starsPrice} Telegram Stars):</b> Get instant unlimited videos for 24 hours, plus permission to save and forward any video.
-• <b>Option 2 — Wait 24 Hours:</b> Your free preview limit refreshes automatically in <b>${waitText}</b>.
+• <b>Option 1 — Buy Premium (${starsPrice} Telegram Stars):</b> Get instant unlimited videos for 24 hours, plus permission to save and forward any video.${adLine}
+• <b>${waitOptionNum} — Wait 24 Hours:</b> Your free preview limit refreshes automatically in <b>${waitText}</b>.
 
-Upgrade now to keep watching immediately without waiting.
+Choose an option below to keep watching:
 `.trim();
+
+      const paywallButtons = [
+        [Markup.button.callback(`Buy Premium Now (${starsPrice} Stars)`, 'action_buy_stars_1day')]
+      ];
+      if (canShowWebApp && adStatus.remainingToday > 0) {
+        const label = adStatus.cooldownRemainingSeconds > 0
+          ? `Watch Ad (Ready in ${adStatus.cooldownRemainingSeconds}s)`
+          : `Watch Ad (+${adStatus.bonusVideosPerAd} Videos)`;
+        paywallButtons.push([Markup.button.webApp(label, `${adStatus.miniAppUrl}/reward`)]);
+      }
+      paywallButtons.push([
+        Markup.button.callback('Premium Benefits', 'action_sub_info'),
+        Markup.button.callback('Contact Admin', 'action_request')
+      ]);
 
       return ctx.reply(paywallMsg, {
         parse_mode: 'HTML',
-        ...Markup.inlineKeyboard([
-          [Markup.button.callback(`Buy Premium Now (${starsPrice} Stars)`, 'action_buy_stars_1day')],
-          [
-            Markup.button.callback('Premium Benefits', 'action_sub_info'),
-            Markup.button.callback('Contact Admin', 'action_request')
-          ]
-        ])
+        ...Markup.inlineKeyboard(paywallButtons)
       });
     }
 
@@ -464,6 +492,8 @@ Upgrade now to keep watching immediately without waiting.
 
     if (access.reason === 'free_trial') {
       await incrementFreeVideoUsed(ctx.chat.id);
+    } else if (access.reason === 'ad_bonus') {
+      await consumeBonusVideo(ctx.chat.id);
     }
   };
 
@@ -803,6 +833,9 @@ ${escapeHtml(userMessageText || '(Media attached)')}
       const reminderLabel = settings.expiryRemindersEnabled
         ? '⏰ Expiry Alerts: ON'
         : '🔕 Expiry Alerts: OFF';
+      const adsLabel = settings.adsEnabled
+        ? `📺 Ads: ON (${String(settings.adProvider || 'test').toUpperCase()})`
+        : '📺 Ads: OFF';
 
       const adminStatsMsg = `
 👑 <b>Admin Control & Channel Stats</b>
@@ -811,6 +844,7 @@ ${escapeHtml(userMessageText || '(Media attached)')}
 🚫 <b>Blocked Users:</b> ${globalStats.bannedClients || 0}
 🟢 <b>Active VIP Subscribers:</b> ${globalStats.subscribedClients}
 💰 <b>Stars Revenue:</b> ${revenue.totalStars} XTR (Today: ${revenue.todayStars} | Conv: ${revenue.conversionRate}%)
+📺 <b>Ad Rewards Granted:</b> ${globalStats.totalAdRewards || 0} (${settings.adsEnabled ? String(settings.adProvider || 'test').toUpperCase() : 'OFF'})
 📡 <b>Connected Channels:</b> ${activeChannels.length} active / ${allChannels.length} total
 📼 <b>Channel Videos in Catalog:</b> ${videoCount}
 🎥 <b>Total Videos Delivered:</b> ${globalStats.totalVideosSent}
@@ -837,7 +871,10 @@ ${escapeHtml(userMessageText || '(Media attached)')}
           Markup.button.callback(reminderLabel, 'admin_toggle_reminders')
         ],
         [
-          Markup.button.callback('⚙️ Live Settings', 'admin_settings'),
+          Markup.button.callback(adsLabel, 'admin_toggle_ads'),
+          Markup.button.callback('⚙️ Live Settings', 'admin_settings')
+        ],
+        [
           Markup.button.callback('🔄 Sync Firebase DB', 'admin_sync_db')
         ]
       ]);
@@ -850,6 +887,7 @@ ${escapeHtml(userMessageText || '(Media attached)')}
     const subStatus = access.status || getSubscriptionStatus(ctx.chat.id);
     const starsPrice = getStarsPrice();
     const payments = getClientPaymentSummary(ctx.chat.id);
+    const adStatus = getAdRewardStatus(ctx.chat.id);
 
     let subText;
     if (subStatus.isSubscribed) {
@@ -858,6 +896,8 @@ ${escapeHtml(userMessageText || '(Media attached)')}
         : `Premium Active (Expires in ${subStatus.remainingHours}h — saving unlocked)`;
     } else if (access.allowed && access.reason === 'free_trial') {
       subText = `Free Plan (${access.remainingFree} free video(s) remaining)`;
+    } else if (access.allowed && access.reason === 'ad_bonus') {
+      subText = `Free Limit Reached (Using ${access.remainingBonus} ad-bonus video(s))`;
     } else {
       const waitText = access.remainingWaitMs > 0 ? formatWaitTime(access.remainingWaitMs) : '24h';
       subText = `Free Limit Reached (Refreshes in ${waitText})`;
@@ -871,6 +911,7 @@ ${escapeHtml(userMessageText || '(Media attached)')}
 • <b>Username:</b> ${escapeHtml(handle)}
 • <b>User ID:</b> <code>${ctx.chat.id}</code>
 • <b>Plan Status:</b> ${subText}
+• <b>Bonus Videos (Ads):</b> ${adStatus.bonusVideos} (Ads today: ${adStatus.usedToday}/${adStatus.maxPerDay})
 • <b>Videos Watched:</b> ${client?.videosReceived || 0}
 • <b>Total Stars Paid:</b> ${payments.totalStars} XTR
 • <b>Member Since:</b> ${client?.firstSeen ? new Date(client.firstSeen).toLocaleDateString() : 'Today'}
@@ -879,6 +920,9 @@ ${escapeHtml(userMessageText || '(Media attached)')}
     const buttons = [];
     if (!subStatus.isSubscribed) {
       buttons.push([Markup.button.callback(`Upgrade to Premium (${starsPrice} Stars)`, 'action_buy_stars_1day')]);
+      if (ctx.chat.type === 'private' && adStatus.enabled && adStatus.miniAppUrl.startsWith('https://')) {
+        buttons.push([Markup.button.webApp(`Watch Ad (+${adStatus.bonusVideosPerAd} Videos)`, `${adStatus.miniAppUrl}/reward`)]);
+      }
     }
     buttons.push([Markup.button.callback('Watch Video', 'action_random_video')]);
 
@@ -942,6 +986,7 @@ ${escapeHtml(userMessageText || '(Media attached)')}
 
 /start - Open main menu
 /random - Watch a video
+/reward - Watch a short ad for bonus videos
 /plan - View Premium Pass benefits &amp; pricing
 /profile - View your profile and subscription status
 /request - Request a video or contact support
@@ -963,6 +1008,7 @@ ${escapeHtml(userMessageText || '(Media attached)')}
    • /ban &lt;user_id&gt; [reason] | /unban &lt;user_id&gt; | /banlist - Manage blocklist
    • /protect_free [on|off] - Toggle saving lock on free videos (VIP always saves)
    • /reminders [on|off] - Toggle auto expiry reminders
+   • /ads [on|off] - Toggle rewarded ads Mini App
    • /broadcast_random - Send a random video to all clients
    • /sync_channel &lt;min_id&gt; &lt;max_id&gt; - Scan channel message IDs
    • /clear_channel - Clear catalog`;
@@ -1622,6 +1668,68 @@ ${escapeHtml(userMessageText || '(Media attached)')}
     );
   });
 
+  // User command: /reward (opens Telegram Mini App rewarded ad page)
+  bot.command(['reward', 'rewards', 'watchad'], async (ctx) => {
+    const adStatus = getAdRewardStatus(ctx.chat.id);
+    if (!adStatus.enabled) {
+      return ctx.reply('Rewarded ads are currently paused. Please try again later or upgrade to Premium with /plan.');
+    }
+    if (ctx.chat.type !== 'private') {
+      return ctx.reply('Please open the bot in a private chat to watch rewarded ads and earn bonus videos.');
+    }
+    if (!adStatus.miniAppUrl.startsWith('https://')) {
+      return ctx.reply('Reward Mini App URL must be HTTPS. Ask the administrator to configure miniAppUrl.');
+    }
+
+    const msg = `
+<b>Free Video Rewards</b>
+
+Watch a short sponsor clip to earn <b>+${adStatus.bonusVideosPerAd} bonus videos</b> instantly.
+
+• <b>Current Bonus Balance:</b> ${adStatus.bonusVideos} video${adStatus.bonusVideos === 1 ? '' : 's'}
+• <b>Rewards Used Today:</b> ${adStatus.usedToday} / ${adStatus.maxPerDay}
+• <b>Mode:</b> ${escapeHtml(String(adStatus.provider || 'test').toUpperCase())}
+
+Tap below to open the rewards player:
+`.trim();
+
+    return ctx.reply(msg, {
+      parse_mode: 'HTML',
+      ...Markup.inlineKeyboard([
+        [Markup.button.webApp(`Watch Ad (+${adStatus.bonusVideosPerAd} Videos)`, `${adStatus.miniAppUrl}/reward`)]
+      ])
+    });
+  });
+
+  // Admin command: /ads [on|off]
+  bot.command('ads', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply('Admin only.');
+    const arg = ctx.message.text.split(' ').filter(Boolean)[1]?.toLowerCase();
+    const current = getBotSettings().adsEnabled;
+    const nextVal = arg === 'on' ? true : (arg === 'off' ? false : !current);
+    const updated = updateBotSettings({ adsEnabled: nextVal });
+    return ctx.reply(
+      nextVal
+        ? `<b>Rewarded Ads: ON</b>\nProvider: <code>${escapeHtml(updated.adProvider)}</code> | Bonus: +${updated.bonusVideosPerAd}/ad | Cap: ${updated.maxAdRewardsPerDay}/day`
+        : '<b>Rewarded Ads: OFF</b>',
+      { parse_mode: 'HTML' }
+    );
+  });
+
+  bot.action('admin_toggle_ads', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    const current = getBotSettings().adsEnabled;
+    const nextVal = !current;
+    const updated = updateBotSettings({ adsEnabled: nextVal });
+    await ctx.answerCbQuery(nextVal ? 'Rewarded Ads ON' : 'Rewarded Ads OFF');
+    await ctx.reply(
+      nextVal
+        ? `<b>Rewarded Ads: ON</b> (Provider: <code>${escapeHtml(updated.adProvider)}</code>)`
+        : '<b>Rewarded Ads: OFF</b>',
+      { parse_mode: 'HTML' }
+    );
+  });
+
   // /sync_channel <min_id> <max_id>: Scan a range of message IDs in the channel
   bot.command('sync_channel', async (ctx) => {
     if (!isAdmin(ctx)) return ctx.reply('⛔ Admin only command.');
@@ -1806,12 +1914,23 @@ ${escapeHtml(userMessageText || '(Media attached)')}
 • <b>rateLimitSeconds:</b> <code>${s.rateLimitSeconds}</code>s
 • <b>expiryRemindersEnabled:</b> <code>${s.expiryRemindersEnabled}</code>
 
+<b>Rewarded Ads (Mini App):</b>
+• <b>adsEnabled:</b> <code>${s.adsEnabled}</code>
+• <b>adProvider:</b> <code>${escapeHtml(s.adProvider)}</code> (test | adsgram | monetag)
+• <b>adBlockId:</b> <code>${escapeHtml(s.adBlockId || 'Not set')}</code>
+• <b>bonusVideosPerAd:</b> <code>${s.bonusVideosPerAd}</code>
+• <b>maxAdRewardsPerDay:</b> <code>${s.maxAdRewardsPerDay}</code>
+• <b>adCooldownSeconds:</b> <code>${s.adCooldownSeconds}</code>s
+• <b>adTestDurationSeconds:</b> <code>${s.adTestDurationSeconds}</code>s
+• <b>miniAppUrl:</b> <code>${escapeHtml(s.miniAppUrl)}</code>
+
 <b>Update instantly:</b>
 <code>/set stars1DayPrice 20</code>
 <code>/set freeVideosLimit 3</code>
-<code>/set autoSendOnStart false</code>
-<code>/set rateLimitSeconds 5</code>
-<code>/set channelId -1003865751619</code>
+<code>/set adProvider adsgram</code>
+<code>/set adBlockId 1234</code>
+<code>/set bonusVideosPerAd 3</code>
+<code>/set maxAdRewardsPerDay 5</code>
 
 <i>You can also edit these directly in Firebase Console under <code>settings/bot</code> — changes apply live.</i>
 `.trim();
@@ -1840,7 +1959,15 @@ ${escapeHtml(userMessageText || '(Media attached)')}
       'freeVideosLimit',
       'protectFreeVideos',
       'rateLimitSeconds',
-      'expiryRemindersEnabled'
+      'expiryRemindersEnabled',
+      'adsEnabled',
+      'adProvider',
+      'adBlockId',
+      'bonusVideosPerAd',
+      'maxAdRewardsPerDay',
+      'adCooldownSeconds',
+      'adTestDurationSeconds',
+      'miniAppUrl'
     ];
 
     if (!key || value === '' || !allowedKeys.includes(key)) {

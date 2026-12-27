@@ -447,6 +447,14 @@ export function renderHealthPage(data) {
             <span class="info-key">Auto Expiry Alerts</span>
             <span class="info-val">${settings.expiryRemindersEnabled !== false ? '🟢 Enabled' : '⚪ Disabled'}</span>
           </div>
+          <div class="info-item">
+            <span class="info-key">Rewarded Ads</span>
+            <span class="info-val">${settings.adsEnabled !== false ? `ON (${String(settings.adProvider || 'test').toUpperCase()})` : 'OFF'}</span>
+          </div>
+          <div class="info-item">
+            <span class="info-key">Ad Rewards Granted</span>
+            <span class="info-val">${stats.totalAdRewards || 0}</span>
+          </div>
         </div>
       </div>
 
@@ -502,6 +510,10 @@ export function renderHealthPage(data) {
           <div class="info-item">
             <span class="info-key">Revenue JSON</span>
             <span class="info-val"><a href="/api/revenue" style="color: #38bdf8;">/api/revenue</a></span>
+          </div>
+          <div class="info-item">
+            <span class="info-key">Rewards Mini App</span>
+            <span class="info-val"><a href="/reward" style="color: #38bdf8;">/reward</a></span>
           </div>
         </div>
       </div>

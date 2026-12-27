@@ -510,6 +510,136 @@ assert.strictEqual(mediaSummary.sent, 1, 'Media broadcast should send to target 
 assert.strictEqual(copiedCalls[0].opts.caption, 'Custom Giveaway Caption', 'Caption must be passed through to copyMessage');
 console.log('✅ Test 27 Passed: Media broadcast with caption works for channels, users, and everywhere');
 
+// Test 28: Telegram Mini App initData HMAC-SHA256 verification
+const crypto = await import('crypto');
+const {
+  verifyTelegramInitData,
+  createAdSession,
+  completeAdSession,
+  clearAdSessions
+} = await import('../src/adRewardService.js');
+const {
+  getAdRewardStatus,
+  consumeBonusVideo
+} = await import('../src/storage.js');
+const { renderRewardPage } = await import('../src/rewardPage.js');
+
+const buildSignedInitData = (userObj, botToken, authDateSec) => {
+  const params = new URLSearchParams();
+  params.set('auth_date', String(authDateSec));
+  params.set('query_id', 'AAHdF6IQAAAAAN0XohDhrOrc');
+  params.set('user', JSON.stringify(userObj));
+  const pairs = Array.from(params.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .sort()
+    .join('\n');
+  const secretKey = crypto.createHmac('sha256', 'WebAppData').update(botToken).digest();
+  const hash = crypto.createHmac('sha256', secretKey).update(pairs).digest('hex');
+  params.set('hash', hash);
+  return params.toString();
+};
+
+const fakeToken = '123456:TEST_BOT_TOKEN_FOR_INITDATA';
+const nowSec = Math.floor(Date.now() / 1000);
+const validInitData = buildSignedInitData({ id: 22110099, first_name: 'AdTester' }, fakeToken, nowSec);
+const okVerify = verifyTelegramInitData(validInitData, fakeToken, 86400, nowSec * 1000);
+assert.strictEqual(okVerify.valid, true, 'Valid HMAC initData must pass');
+assert.strictEqual(okVerify.user.id, 22110099, 'Verified user ID must match');
+
+const tamperedInitData = validInitData.replace('AdTester', 'Hacker');
+assert.strictEqual(verifyTelegramInitData(tamperedInitData, fakeToken, 86400, nowSec * 1000).valid, false, 'Tampered initData must fail');
+
+const expiredInitData = buildSignedInitData({ id: 22110099, first_name: 'AdTester' }, fakeToken, nowSec - 90000);
+assert.strictEqual(verifyTelegramInitData(expiredInitData, fakeToken, 86400, nowSec * 1000).valid, false, 'Expired auth_date must fail');
+console.log('✅ Test 28 Passed: Telegram Mini App initData HMAC-SHA256 verification works');
+
+// Test 29: Rewarded Ad session lifecycle (too_early, grant, replay, cooldown, daily cap, missing blockId)
+clearAdSessions();
+updateBotSettings({
+  adsEnabled: true,
+  adProvider: 'test',
+  adBlockId: '',
+  bonusVideosPerAd: 2,
+  maxAdRewardsPerDay: 2,
+  adCooldownSeconds: 30,
+  adTestDurationSeconds: 5,
+  freeVideosLimit: 1
+});
+registerClient({ id: 22110099, first_name: 'AdTester', username: 'adtester' });
+const adT0 = Date.now();
+const s1 = createAdSession(22110099, adT0);
+assert.strictEqual(s1.ok, true, 'First ad session should be created');
+assert.strictEqual(s1.provider, 'test');
+
+const early = completeAdSession(22110099, s1.sessionId, adT0 + 1000);
+assert.strictEqual(early.ok, false, 'Completing before minDurationMs must be rejected');
+assert.strictEqual(early.code, 'too_early');
+
+const wrongUser = completeAdSession(99999999, s1.sessionId, adT0 + 6000);
+assert.strictEqual(wrongUser.ok, false, 'Completing another user session must be rejected');
+assert.strictEqual(wrongUser.code, 'session_mismatch');
+
+const claimed = completeAdSession(22110099, s1.sessionId, adT0 + 6000);
+assert.strictEqual(claimed.ok, true, 'Completing after duration must succeed');
+assert.strictEqual(claimed.awarded, 2, 'Should award configured bonusVideosPerAd');
+assert.strictEqual(claimed.bonusVideos, 2, 'Bonus balance should now be 2');
+
+const replay = completeAdSession(22110099, s1.sessionId, adT0 + 7000);
+assert.strictEqual(replay.ok, false, 'Replaying a claimed session must be rejected');
+assert.strictEqual(replay.code, 'already_claimed');
+
+const duringCooldown = createAdSession(22110099, adT0 + 10000);
+assert.strictEqual(duringCooldown.ok, false, 'Starting ad during cooldown must be blocked');
+assert.strictEqual(duringCooldown.code, 'cooldown_active');
+
+const s2 = createAdSession(22110099, adT0 + 40000);
+assert.strictEqual(s2.ok, true, 'Starting ad after cooldown should succeed');
+const claimed2 = completeAdSession(22110099, s2.sessionId, adT0 + 46000);
+assert.strictEqual(claimed2.ok, true);
+assert.strictEqual(claimed2.bonusVideos, 4);
+
+const overCap = createAdSession(22110099, adT0 + 90000);
+assert.strictEqual(overCap.ok, false, 'Exceeding maxAdRewardsPerDay must be blocked');
+assert.strictEqual(overCap.code, 'daily_limit_reached');
+
+updateBotSettings({ adProvider: 'adsgram', adBlockId: '' });
+const missingBlock = createAdSession(22110099, adT0 + 25 * 60 * 60 * 1000);
+assert.strictEqual(missingBlock.ok, false, 'Adsgram without adBlockId must fail cleanly');
+assert.strictEqual(missingBlock.code, 'missing_block_id');
+updateBotSettings({ adProvider: 'test' });
+console.log('✅ Test 29 Passed: Ad session security, duration, replay, cooldown, and daily cap work');
+
+// Test 30: Bonus videos unlock access after daily free limit is exhausted
+incrementFreeVideoUsed(22110099, adT0);
+const bonusAccess = canUserAccessVideo(22110099, adT0 + 5000);
+assert.strictEqual(bonusAccess.allowed, true, 'User with bonusVideos must be allowed after free limit');
+assert.strictEqual(bonusAccess.reason, 'ad_bonus');
+assert.strictEqual(bonusAccess.remainingBonus, 4);
+
+await consumeBonusVideo(22110099, adT0 + 6000);
+assert.strictEqual(getAdRewardStatus(22110099, adT0 + 6000).bonusVideos, 3, 'consumeBonusVideo must decrement bonus balance');
+await consumeBonusVideo(22110099, adT0 + 7000);
+await consumeBonusVideo(22110099, adT0 + 8000);
+await consumeBonusVideo(22110099, adT0 + 9000);
+
+const lockedAgain = canUserAccessVideo(22110099, adT0 + 10000);
+assert.strictEqual(lockedAgain.allowed, false, 'User with 0 bonus and exhausted free limit must see paywall');
+assert.strictEqual(lockedAgain.reason, 'subscription_required');
+assert.ok(lockedAgain.adStatus, 'Paywall result must include adStatus');
+console.log('✅ Test 30 Passed: Bonus videos grant access after daily limit and decrement properly');
+
+// Test 31: Mini App reward page renders cleanly for all providers
+const testHtml = renderRewardPage({ adProvider: 'test', bonusVideosPerAd: 2, maxAdRewardsPerDay: 5 });
+assert.ok(testHtml.includes('telegram-web-app.js'), 'Reward page must load Telegram WebApp SDK');
+assert.ok(testHtml.includes('TEST MODE'), 'Test mode badge must appear');
+const adsgramHtml = renderRewardPage({ adProvider: 'adsgram', adBlockId: '9999' });
+assert.ok(adsgramHtml.includes('ADSGRAM'), 'Adsgram badge must appear');
+const monetagHtml = renderRewardPage({ adProvider: 'monetag', adBlockId: '8888' });
+assert.ok(monetagHtml.includes('MONETAG'), 'Monetag badge must appear');
+console.log('✅ Test 31 Passed: Mini App /reward page renders test, adsgram, and monetag modes');
+
+updateBotSettings(prevSettingsSnapshot);
+
 // Clean up temporary test artifacts (wait for async writes before deleting)
 await new Promise(r => setTimeout(r, 800));
 if (isFirestoreEnabled()) {
@@ -517,6 +647,7 @@ if (isFirestoreEnabled()) {
   await db.collection('clients').doc('55443322').delete().catch(() => {});
   await db.collection('clients').doc('44332211').delete().catch(() => {});
   await db.collection('clients').doc('33221100').delete().catch(() => {});
+  await db.collection('clients').doc('22110099').delete().catch(() => {});
   await db.collection('payments').doc('test_expiry_soon_charge').delete().catch(() => {});
   await db.collection('settings').doc('bot').set(prevSettingsSnapshot, { merge: true }).catch(() => {});
 }
