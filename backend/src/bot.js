@@ -341,7 +341,7 @@ export function createBot(token) {
 
     const accountStatus = subStatus.isSubscribed
       ? `<b>Premium Active</b> (${subStatus.isAdmin ? 'Admin Access' : `${subStatus.remainingHours}h remaining`})`
-      : `<b>Free Plan</b> (${freeLimit} free video${freeLimit === 1 ? '' : 's'} per 24 hours)`;
+      : `<b>Free Plan</b> (${freeLimit} free video${freeLimit === 1 ? '' : 's'} per day, resets at 12:00 AM)`;
 
     const welcomeMsg = subStatus.isSubscribed
       ? `
@@ -438,7 +438,7 @@ Tap <b>Watch Video</b> below to claim your free preview, or unlock <b>Premium</b
       const freeLimit = getFreeVideosLimit();
       const waitText = access.remainingWaitMs > 0
         ? formatWaitTime(access.remainingWaitMs)
-        : '24h';
+        : '12:00 AM';
       const adStatus = access.adStatus || getAdRewardStatus(ctx.chat.id);
       const canShowWebApp = ctx.chat.type === 'private' && adStatus.enabled && adStatus.miniAppUrl.startsWith('https://');
 
@@ -447,7 +447,7 @@ Tap <b>Watch Video</b> below to claim your free preview, or unlock <b>Premium</b
         if (adStatus.remainingToday > 0) {
           adLine = `\n• <b>Option 2 — Watch a Short Ad:</b> Unlock <b>+${adStatus.bonusVideosPerAd} free bonus videos</b> instantly (${adStatus.remainingToday}/${adStatus.maxPerDay} ad rewards left today).`;
         } else {
-          adLine = `\n• <b>Option 2 — Daily Ad Limit Reached:</b> Ad rewards refresh in 24 hours.`;
+          adLine = `\n• <b>Option 2 — Daily Ad Limit Reached:</b> Ad rewards reset at 12:00 AM.`;
         }
       }
       const waitOptionNum = adStatus.enabled ? 'Option 3' : 'Option 2';
@@ -455,11 +455,11 @@ Tap <b>Watch Video</b> below to claim your free preview, or unlock <b>Premium</b
       const paywallMsg = `
 <b>Daily Free Limit Reached</b>
 
-You have used all <b>${freeLimit}</b> free video${freeLimit === 1 ? '' : 's'} for this 24-hour window.
+You have used all <b>${freeLimit}</b> free video${freeLimit === 1 ? '' : 's'} for today.
 
 <b>How to continue:</b>
 • <b>Option 1 — Buy Premium (${starsPrice} Telegram Stars):</b> Get instant unlimited videos for 24 hours, plus permission to save and forward any video.${adLine}
-• <b>${waitOptionNum} — Wait 24 Hours:</b> Your free preview limit refreshes automatically in <b>${waitText}</b>.
+• <b>${waitOptionNum} — Wait Until 12:00 AM:</b> Your free daily limit resets automatically in <b>${waitText}</b>.
 
 Choose an option below to keep watching:
 `.trim();
@@ -538,9 +538,9 @@ Choose an option below to keep watching:
 Upgrade for full, unrestricted access to the entire video catalog.
 
 <b>Free vs. Premium:</b>
-• <b>Daily Videos:</b> Free (${freeLimit} per 24h) | <b>Premium: Unlimited</b>
+• <b>Daily Videos:</b> Free (${freeLimit} / day) | <b>Premium: Unlimited</b>
 • <b>Save &amp; Forward:</b> Free (Locked) | <b>Premium: Unlocked</b>
-• <b>Wait Time:</b> Free (24h reset) | <b>Premium: Instant Access</b>
+• <b>Wait Time:</b> Free (Resets 12:00 AM) | <b>Premium: Instant Access</b>
 
 <b>Price:</b> <code>${starsPrice} Telegram Stars (XTR)</code>
 <b>Duration:</b> 24 Hours from activation
@@ -899,8 +899,8 @@ ${escapeHtml(userMessageText || '(Media attached)')}
     } else if (access.allowed && access.reason === 'ad_bonus') {
       subText = `Free Limit Reached (Using ${access.remainingBonus} ad-bonus video(s))`;
     } else {
-      const waitText = access.remainingWaitMs > 0 ? formatWaitTime(access.remainingWaitMs) : '24h';
-      subText = `Free Limit Reached (Refreshes in ${waitText})`;
+      const waitText = access.remainingWaitMs > 0 ? formatWaitTime(access.remainingWaitMs) : '12:00 AM';
+      subText = `Free Limit Reached (Resets at 12:00 AM — in ${waitText})`;
     }
 
     const handle = client?.username ? client.username : 'Not set';
@@ -1822,7 +1822,7 @@ Tap below to open the rewards player:
 
     const planLabel = sub.isSubscribed
       ? (sub.isAdmin ? 'Admin Access' : `Premium (${sub.remainingHours}h left, expires ${new Date(sub.expiresAt).toLocaleString()})`)
-      : `Free (${client.freeVideosUsed || 0}/${freeLimit} used in current 24h cycle)`;
+      : `Free (${client.freeVideosUsed || 0}/${freeLimit} used today — resets 12:00 AM)`;
 
     const fullName = [client.firstName, client.lastName].filter(Boolean).join(' ') || 'User';
     const userHandle = client.username || 'No username';
@@ -1908,7 +1908,8 @@ Tap below to open the rewards player:
 • <b>adminChatId:</b> <code>${escapeHtml(s.adminChatId || 'Not set')}</code>
 • <b>channelId:</b> <code>${escapeHtml(s.channelId || 'Not set')}</code>
 • <b>stars1DayPrice:</b> <code>${s.stars1DayPrice}</code> XTR
-• <b>freeVideosLimit:</b> <code>${s.freeVideosLimit}</code> / 24h
+• <b>freeVideosLimit:</b> <code>${s.freeVideosLimit}</code> / day (resets 12:00 AM)
+• <b>dailyResetTimezone:</b> <code>${escapeHtml(s.dailyResetTimezone || 'Asia/Kolkata')}</code>
 • <b>autoSendOnStart:</b> <code>${s.autoSendOnStart}</code>
 • <b>protectFreeVideos:</b> <code>${s.protectFreeVideos}</code>
 • <b>rateLimitSeconds:</b> <code>${s.rateLimitSeconds}</code>s
@@ -1967,7 +1968,8 @@ Tap below to open the rewards player:
       'maxAdRewardsPerDay',
       'adCooldownSeconds',
       'adTestDurationSeconds',
-      'miniAppUrl'
+      'miniAppUrl',
+      'dailyResetTimezone'
     ];
 
     if (!key || value === '' || !allowedKeys.includes(key)) {

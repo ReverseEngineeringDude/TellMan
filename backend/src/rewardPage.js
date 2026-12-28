@@ -413,7 +413,7 @@ export function renderRewardPage(settings = {}) {
       }
 
       if (status.remainingToday <= 0) {
-        el.statusLine.textContent = 'Daily limit reached. Come back after 24 hours or upgrade to Premium.';
+        el.statusLine.textContent = 'Daily limit reached. Resets at 12:00 AM or upgrade to Premium.';
         el.watchBtn.disabled = true;
         el.watchBtn.textContent = 'Daily Limit Reached';
         return;

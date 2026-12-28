@@ -37,8 +37,19 @@ function getEnvFallbackSettings() {
     maxAdRewardsPerDay: parseInt(process.env.MAX_AD_REWARDS_PER_DAY || '5', 10),
     adCooldownSeconds: parseInt(process.env.AD_COOLDOWN_SECONDS || '30', 10),
     adTestDurationSeconds: parseInt(process.env.AD_TEST_DURATION_SECONDS || '5', 10),
-    miniAppUrl: (process.env.MINI_APP_URL || process.env.PUBLIC_URL || 'https://tellman.onrender.com').trim().replace(/\/+$/, '')
+    miniAppUrl: (process.env.MINI_APP_URL || process.env.PUBLIC_URL || 'https://tellman.onrender.com').trim().replace(/\/+$/, ''),
+    dailyResetTimezone: (process.env.DAILY_RESET_TIMEZONE || 'Asia/Kolkata').trim()
   };
+}
+
+function getValidTimezone(tz) {
+  const candidate = String(tz || 'Asia/Kolkata').trim() || 'Asia/Kolkata';
+  try {
+    Intl.DateTimeFormat('en-US', { timeZone: candidate });
+    return candidate;
+  } catch {
+    return 'Asia/Kolkata';
+  }
 }
 
 function normalizeSettings(raw = {}) {
@@ -72,7 +83,8 @@ function normalizeSettings(raw = {}) {
     maxAdRewardsPerDay: Number.isNaN(maxAdsNum) ? 5 : Math.max(0, maxAdsNum),
     adCooldownSeconds: Number.isNaN(adCooldownNum) ? 30 : Math.max(0, adCooldownNum),
     adTestDurationSeconds: Number.isNaN(adDurationNum) ? 5 : Math.min(60, Math.max(3, adDurationNum)),
-    miniAppUrl: String(merged.miniAppUrl || 'https://tellman.onrender.com').trim().replace(/\/+$/, '')
+    miniAppUrl: String(merged.miniAppUrl || 'https://tellman.onrender.com').trim().replace(/\/+$/, ''),
+    dailyResetTimezone: getValidTimezone(merged.dailyResetTimezone)
   };
 }
 
@@ -945,13 +957,72 @@ export async function getSubscriptionStatusAsync(chatId) {
   return status;
 }
 
-const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
+/**
+ * Get the configured IANA timezone for daily 12:00 AM resets (defaults to Asia/Kolkata / IST).
+ */
+export function getDailyResetTimezone() {
+  return getValidTimezone(getBotSettings().dailyResetTimezone);
+}
 
 /**
- * Shared 24-hour free trial evaluation with automatic limit refresh after 24h
+ * Returns YYYY-MM-DD calendar date key in the specified IANA timezone.
+ */
+export function getDayKey(ms = Date.now(), timeZone = getDailyResetTimezone()) {
+  const tz = getValidTimezone(timeZone);
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(new Date(ms));
+  const y = parts.find(p => p.type === 'year')?.value;
+  const m = parts.find(p => p.type === 'month')?.value;
+  const d = parts.find(p => p.type === 'day')?.value;
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * Returns exact UTC epoch ms of the next 12:00 AM (00:00:00.000) in `timeZone`.
+ */
+export function getNextMidnightMs(nowMs = Date.now(), timeZone = getDailyResetTimezone()) {
+  const tz = getValidTimezone(timeZone);
+  const currentDay = getDayKey(nowMs, tz);
+
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz,
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit'
+  }).formatToParts(new Date(nowMs));
+  const h = Number(parts.find(p => p.type === 'hour')?.value || 0) % 24;
+  const min = Number(parts.find(p => p.type === 'minute')?.value || 0);
+  const sec = Number(parts.find(p => p.type === 'second')?.value || 0);
+  const elapsedTodayMs = ((h * 3600) + (min * 60) + sec) * 1000 + (nowMs % 1000);
+  let candidate = nowMs + (24 * 60 * 60 * 1000 - elapsedTodayMs);
+
+  // Snap accurately across any DST transition within ±2h
+  if (getDayKey(candidate, tz) === currentDay) {
+    candidate += 2 * 60 * 60 * 1000;
+  }
+  while (getDayKey(candidate - 60000, tz) !== currentDay) {
+    candidate -= 60000;
+  }
+  while (getDayKey(candidate - 1000, tz) !== currentDay) {
+    candidate -= 1000;
+  }
+  return candidate - (candidate % 1000);
+}
+
+/**
+ * Shared daily free-trial evaluation — resets automatically at 12:00 AM every day
+ * in `dailyResetTimezone` (default: Asia/Kolkata / IST).
  */
 function evaluateFreeTrialAccess(chatId, status, nowMs = Date.now()) {
   const freeLimit = getFreeVideosLimit();
+  const tz = getDailyResetTimezone();
+  const todayKey = getDayKey(nowMs, tz);
+  const nextMidnightMs = getNextMidnightMs(nowMs, tz);
   const clients = readJsonFile(CLIENTS_FILE, {});
   const idStr = String(chatId);
   const client = clients[idStr];
@@ -964,25 +1035,20 @@ function evaluateFreeTrialAccess(chatId, status, nowMs = Date.now()) {
     return {
       allowed: false,
       reason: 'subscription_required',
-      remainingWaitMs: 0,
-      resetAt: null,
+      remainingWaitMs: Math.max(0, nextMidnightMs - nowMs),
+      resetAt: new Date(nextMidnightMs).toISOString(),
       adStatus: getAdRewardStatus(chatId, nowMs),
       status
     };
   }
 
   const used = client?.freeVideosUsed || 0;
-
-  if (used < freeLimit) {
-    return { allowed: true, reason: 'free_trial', remainingFree: freeLimit - used, remainingBonus: bonusBalance, status };
-  }
-
   const windowStart = client?.freeTrialWindowStart || client?.lastVideoAt || client?.firstSeen;
-  const startMs = windowStart ? new Date(windowStart).getTime() : nowMs;
-  const resetAtMs = startMs + TWENTY_FOUR_HOURS_MS;
+  const startMs = windowStart ? new Date(windowStart).getTime() : 0;
+  const isNewDay = Boolean(used > 0 && startMs > 0 && getDayKey(startMs, tz) !== todayKey);
 
-  if (nowMs >= resetAtMs) {
-    // 24 hours elapsed: refresh free limit atomically with updated timestamp
+  if (isNewDay) {
+    // New calendar day (past 12:00 AM): refresh free limit atomically
     let syncPromise = null;
     if (client) {
       client.freeVideosUsed = 0;
@@ -999,14 +1065,18 @@ function evaluateFreeTrialAccess(chatId, status, nowMs = Date.now()) {
     return { allowed: true, reason: 'free_trial', remainingFree: freeLimit, remainingBonus: bonusBalance, refreshed: true, syncPromise, status };
   }
 
+  if (used < freeLimit) {
+    return { allowed: true, reason: 'free_trial', remainingFree: freeLimit - used, remainingBonus: bonusBalance, status };
+  }
+
   // Daily free videos exhausted — allow spending earned ad-reward bonus videos!
   if (bonusBalance > 0) {
     return {
       allowed: true,
       reason: 'ad_bonus',
       remainingBonus: bonusBalance,
-      remainingWaitMs: Math.max(0, resetAtMs - nowMs),
-      resetAt: new Date(resetAtMs).toISOString(),
+      remainingWaitMs: Math.max(0, nextMidnightMs - nowMs),
+      resetAt: new Date(nextMidnightMs).toISOString(),
       status
     };
   }
@@ -1014,18 +1084,19 @@ function evaluateFreeTrialAccess(chatId, status, nowMs = Date.now()) {
   return {
     allowed: false,
     reason: 'subscription_required',
-    remainingWaitMs: Math.max(0, resetAtMs - nowMs),
-    resetAt: new Date(resetAtMs).toISOString(),
+    remainingWaitMs: Math.max(0, nextMidnightMs - nowMs),
+    resetAt: new Date(nextMidnightMs).toISOString(),
     adStatus: getAdRewardStatus(chatId, nowMs),
     status
   };
 }
 
 /**
- * Compute current ad-reward eligibility, daily cap, cooldown, and bonus balance for a user
+ * Compute current ad-reward eligibility, daily cap (resets 12:00 AM), cooldown, and bonus balance
  */
 export function getAdRewardStatus(chatId, nowMs = Date.now()) {
   const settings = getBotSettings();
+  const tz = getValidTimezone(settings.dailyResetTimezone);
   const client = getClient(chatId) || {};
   const bonusVideos = Math.max(0, Number(client.bonusVideos) || 0);
   const maxPerDay = Math.max(0, Number(settings.maxAdRewardsPerDay) || 0);
@@ -1033,7 +1104,7 @@ export function getAdRewardStatus(chatId, nowMs = Date.now()) {
 
   let usedToday = Math.max(0, Number(client.adRewardsToday) || 0);
   const winStart = client.adRewardWindowStart ? new Date(client.adRewardWindowStart).getTime() : 0;
-  if (!winStart || (nowMs - winStart) >= TWENTY_FOUR_HOURS_MS) {
+  if (!winStart || getDayKey(winStart, tz) !== getDayKey(nowMs, tz)) {
     usedToday = 0;
   }
 
@@ -1051,7 +1122,8 @@ export function getAdRewardStatus(chatId, nowMs = Date.now()) {
     remainingToday,
     cooldownRemainingSeconds: Math.ceil(cooldownRemainingMs / 1000),
     canWatch: Boolean(settings.adsEnabled) && remainingToday > 0 && cooldownRemainingMs === 0 && !client.isBanned,
-    miniAppUrl: settings.miniAppUrl || 'https://tellman.onrender.com'
+    miniAppUrl: settings.miniAppUrl || 'https://tellman.onrender.com',
+    resetAt: new Date(getNextMidnightMs(nowMs, tz)).toISOString()
   };
 }
 
@@ -1082,8 +1154,9 @@ export function grantAdRewardBonus(chatId, bonusCount = null, nowMs = Date.now()
   }
 
   const c = clients[idStr];
+  const tz = getValidTimezone(settings.dailyResetTimezone);
   const prevWin = c.adRewardWindowStart ? new Date(c.adRewardWindowStart).getTime() : 0;
-  if (!prevWin || (nowMs - prevWin) >= TWENTY_FOUR_HOURS_MS) {
+  if (!prevWin || getDayKey(prevWin, tz) !== getDayKey(nowMs, tz)) {
     c.adRewardWindowStart = nowIso;
     c.adRewardsToday = 0;
   }
@@ -1199,9 +1272,13 @@ export function incrementFreeVideoUsed(chatId, nowMs = Date.now()) {
   const clients = readJsonFile(CLIENTS_FILE, {});
   const idStr = String(chatId);
   if (clients[idStr]) {
+    const tz = getDailyResetTimezone();
     const prevStart = clients[idStr].freeTrialWindowStart;
-    if (!prevStart || (nowMs - new Date(prevStart).getTime()) >= TWENTY_FOUR_HOURS_MS) {
+    const prevStartMs = prevStart ? new Date(prevStart).getTime() : 0;
+    const isNewDay = !prevStartMs || getDayKey(prevStartMs, tz) !== getDayKey(nowMs, tz);
+    if (isNewDay) {
       clients[idStr].freeTrialWindowStart = new Date(nowMs).toISOString();
+      clients[idStr].freeVideosUsed = 0;
     }
     clients[idStr].freeVideosUsed = (clients[idStr].freeVideosUsed || 0) + 1;
     clients[idStr].freeTrialUpdatedAt = new Date(nowMs).toISOString();

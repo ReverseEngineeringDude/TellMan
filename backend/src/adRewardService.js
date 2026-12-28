@@ -136,7 +136,7 @@ export function createAdSession(userId, nowMs = Date.now()) {
   if (status.remainingToday <= 0) {
     return {
       ok: false,
-      error: `Daily ad reward limit reached (${status.maxPerDay}/${status.maxPerDay}). Come back in 24 hours or upgrade to Premium.`,
+      error: `Daily ad reward limit reached (${status.maxPerDay}/${status.maxPerDay}). Come back after 12:00 AM or upgrade to Premium.`,
       code: 'daily_limit_reached',
       status
     };

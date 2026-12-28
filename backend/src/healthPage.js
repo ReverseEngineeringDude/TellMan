@@ -336,7 +336,7 @@ export function renderHealthPage(data) {
           </div>
           <div class="info-item">
             <span class="info-key">Free Trial Limit</span>
-            <span class="info-val">${settings.freeVideosLimit ?? 1} video(s)/24h</span>
+            <span class="info-val">${settings.freeVideosLimit ?? 1} video(s)/day (resets 12:00 AM)</span>
           </div>
         </div>
       </div>
