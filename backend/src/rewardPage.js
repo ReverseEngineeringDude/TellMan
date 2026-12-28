@@ -23,7 +23,7 @@ export function renderRewardPage(settings = {}) {
     : (safeConfig.adProvider === 'monetag' ? 'MONETAG' : 'TEST MODE');
   const safeZoneId = safeConfig.adBlockId.replace(/[^a-zA-Z0-9_]/g, '');
   const headSdkTag = (safeConfig.adProvider === 'monetag' && safeZoneId)
-    ? `<script src="https://libtl.com/sdk.js" data-zone="${safeZoneId}" data-sdk="show_${safeZoneId}"></script>`
+    ? `<script>window.__monetagState='loading';</script>\n  <script src="https://libtl.com/sdk.js" data-zone="${safeZoneId}" data-sdk="show_${safeZoneId}" async onload="window.__monetagState='loaded'" onerror="window.__monetagState='error'"></script>`
     : '';
 
   return `<!DOCTYPE html>
@@ -325,6 +325,10 @@ export function renderRewardPage(settings = {}) {
         Watch Ad (+${safeConfig.bonusVideosPerAd} Videos)
       </button>
 
+      <button id="cancelAdBtn" class="btn btn-secondary hidden" type="button">
+        Cancel &amp; Retry
+      </button>
+
       <button id="closeBtn" class="btn btn-secondary hidden" type="button">
         Back to Bot &amp; Watch Video
       </button>
@@ -353,11 +357,15 @@ export function renderRewardPage(settings = {}) {
       progressFill: document.getElementById('progressFill'),
       claimBtn: document.getElementById('claimBtn'),
       watchBtn: document.getElementById('watchBtn'),
+      cancelAdBtn: document.getElementById('cancelAdBtn'),
       closeBtn: document.getElementById('closeBtn')
     };
 
     let cooldownTimer = null;
+    let slowAdTimer = null;
     let activeSessionId = null;
+    let prewarmedSession = null;
+    let currentRunId = 0;
     let isBusy = false;
 
     function showAlert(type, message) {
@@ -451,16 +459,60 @@ export function renderRewardPage(settings = {}) {
       return data;
     }
 
-    function loadScriptOnce(src, attrs = {}) {
+    function withTimeout(promise, timeoutMs, message) {
+      let timerId;
+      return Promise.race([
+        promise.finally(() => clearTimeout(timerId)),
+        new Promise((_, reject) => {
+          timerId = setTimeout(() => reject(new Error(message)), timeoutMs);
+        })
+      ]);
+    }
+
+    function clearSlowAdTimers() {
+      if (slowAdTimer) {
+        clearTimeout(slowAdTimer);
+        slowAdTimer = null;
+      }
+      el.cancelAdBtn.classList.add('hidden');
+    }
+
+    function loadScriptOnce(src, attrs = {}, timeoutMs = 8000) {
       return new Promise((resolve, reject) => {
+        const isMonetag = src.includes('libtl.com/sdk.js');
         const existing = document.querySelector('script[src="' + src + '"]');
-        if (existing) return resolve();
+        if (existing) {
+          if (isMonetag && window.__monetagState === 'error') {
+            existing.remove();
+            window.__monetagState = 'loading';
+          } else {
+            return resolve();
+          }
+        }
+        let settled = false;
+        const done = (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (err) reject(err);
+          else resolve();
+        };
+        const timer = setTimeout(() => {
+          if (isMonetag) window.__monetagState = 'error';
+          done(new Error('Ad server timed out (' + src.replace('https://', '').replace('http://', '').split('/')[0] + '). Disable ad blockers/VPN or Private DNS and try again.'));
+        }, timeoutMs);
         const s = document.createElement('script');
         s.src = src;
         s.async = true;
         Object.keys(attrs).forEach((k) => s.setAttribute(k, attrs[k]));
-        s.onload = () => resolve();
-        s.onerror = () => reject(new Error('Failed to load ad SDK.'));
+        s.onload = () => {
+          if (isMonetag) window.__monetagState = 'loaded';
+          done();
+        };
+        s.onerror = () => {
+          if (isMonetag) window.__monetagState = 'error';
+          done(new Error('Failed to load ad SDK. Disable ad blockers/VPN or Private DNS and try again.'));
+        };
         document.head.appendChild(s);
       });
     }
@@ -487,42 +539,89 @@ export function renderRewardPage(settings = {}) {
     }
 
     async function runAdsgram(blockId) {
-      await loadScriptOnce('https://sad.adsgram.ai/js/sad.min.js');
+      await loadScriptOnce('https://sad.adsgram.ai/js/sad.min.js', {}, 8000);
       if (!window.Adsgram || typeof window.Adsgram.init !== 'function') {
         throw new Error('Adsgram SDK did not initialize.');
       }
       const adController = window.Adsgram.init({ blockId: String(blockId) });
-      await adController.show();
+      await withTimeout(
+        Promise.resolve(adController.show()),
+        45000,
+        'Adsgram ad timed out. Please try again.'
+      );
     }
 
-    function waitForGlobalFn(fnName, timeoutMs = 6000) {
+    function waitForGlobalFn(fnName, timeoutMs = 8000) {
       return new Promise((resolve, reject) => {
         if (typeof window[fnName] === 'function') return resolve(window[fnName]);
+        if (window.__monetagState === 'error') {
+          return reject(new Error('Monetag SDK could not be loaded (blocked by network, VPN, or Private DNS). Try mobile data or disable ad blockers.'));
+        }
         const started = Date.now();
         const timer = setInterval(() => {
           if (typeof window[fnName] === 'function') {
             clearInterval(timer);
             resolve(window[fnName]);
+          } else if (window.__monetagState === 'error') {
+            clearInterval(timer);
+            reject(new Error('Monetag SDK could not be loaded (blocked by network, VPN, or Private DNS). Try mobile data or disable ad blockers.'));
           } else if (Date.now() - started >= timeoutMs) {
             clearInterval(timer);
-            reject(new Error('Monetag SDK did not initialize. Disable ad blockers/VPN and try again.'));
+            reject(new Error('Monetag SDK did not respond in time (libtl.com). Disable ad blockers/VPN/Private DNS or switch to mobile data and retry.'));
           }
         }, 100);
       });
     }
 
-    async function runMonetag(zoneId) {
+    async function ensureMonetagFn(zoneId) {
       const safeId = String(zoneId).replace(/[^a-zA-Z0-9_]/g, '');
       const fnName = 'show_' + safeId;
-      await loadScriptOnce('https://libtl.com/sdk.js', { 'data-zone': safeId, 'data-sdk': fnName });
-      const showFn = await waitForGlobalFn(fnName, 6000);
-      await showFn();
+      if (typeof window[fnName] === 'function') return window[fnName];
+      await loadScriptOnce('https://libtl.com/sdk.js', { 'data-zone': safeId, 'data-sdk': fnName }, 8000);
+      return await waitForGlobalFn(fnName, 8000);
+    }
+
+    function invokeMonetagShow(showFn) {
+      clearSlowAdTimers();
+      slowAdTimer = setTimeout(() => {
+        el.cancelAdBtn.classList.remove('hidden');
+        showAlert('info', 'Ad is taking longer than usual. If no ad appears, your network or ISP may be blocking Monetag (libtl.com). You can tap Cancel & Retry.');
+      }, 8000);
+
+      let callPromise;
+      try {
+        callPromise = Promise.resolve(showFn());
+      } catch (err) {
+        callPromise = Promise.reject(err);
+      }
+
+      return withTimeout(
+        callPromise,
+        45000,
+        'Monetag ad timed out with no response. Please try again on mobile data or with ad blockers/VPN disabled.'
+      ).finally(() => {
+        clearSlowAdTimers();
+      });
+    }
+
+    async function prewarmMonetagSession(status) {
+      if (!status || !status.canWatch || status.provider !== 'monetag') return;
+      if (prewarmedSession && Date.now() < new Date(prewarmedSession.expiresAt).getTime() - 15000) {
+        return;
+      }
+      try {
+        const s = await apiPost('/api/ads/start', { initData });
+        if (s && s.sessionId && s.provider === 'monetag') {
+          prewarmedSession = s;
+        }
+      } catch {}
     }
 
     async function claimReward(sessionId) {
       try {
         const result = await apiPost('/api/ads/complete', { initData, sessionId });
         activeSessionId = null;
+        prewarmedSession = null;
         el.adStage.classList.remove('visible');
         el.claimBtn.classList.add('hidden');
         el.closeBtn.classList.remove('hidden');
@@ -531,6 +630,7 @@ export function renderRewardPage(settings = {}) {
           tg.HapticFeedback.notificationOccurred('success');
         }
         applyStatus(result.status);
+        prewarmMonetagSession(result.status);
       } catch (err) {
         el.claimBtn.classList.remove('hidden');
         showAlert('error', err.message || 'Could not claim reward.');
@@ -540,45 +640,92 @@ export function renderRewardPage(settings = {}) {
       }
     }
 
+    function cancelActiveAd() {
+      currentRunId += 1;
+      clearSlowAdTimers();
+      el.adStage.classList.remove('visible');
+      isBusy = false;
+      activeSessionId = null;
+      showAlert('info', 'Ad cancelled. If Monetag ads keep hanging on this network, try mobile data or disable ad blockers / Private DNS.');
+      refreshStatus();
+    }
+
     async function onWatchClick() {
       if (isBusy) return;
+      const runId = ++currentRunId;
       isBusy = true;
       clearAlert();
+      clearSlowAdTimers();
       el.watchBtn.disabled = true;
-      el.watchBtn.textContent = 'Starting ad...';
       el.closeBtn.classList.add('hidden');
 
       try {
-        const session = await apiPost('/api/ads/start', { initData });
-        activeSessionId = session.sessionId;
-        applyStatus(session.status);
-        el.watchBtn.disabled = true;
+        // Fast synchronous path for Monetag: preserves Telegram WebView user gesture!
+        const zoneId = String(INITIAL_CONFIG.adBlockId || '').replace(/[^a-zA-Z0-9_]/g, '');
+        const monetagFn = (INITIAL_CONFIG.adProvider === 'monetag' && zoneId && typeof window['show_' + zoneId] === 'function')
+          ? window['show_' + zoneId]
+          : null;
+        const validPrewarmed = (
+          prewarmedSession &&
+          prewarmedSession.provider === 'monetag' &&
+          Date.now() < new Date(prewarmedSession.expiresAt).getTime() - 10000
+        ) ? prewarmedSession : null;
 
-        if (session.provider === 'adsgram') {
-          el.watchBtn.textContent = 'Loading Adsgram ad...';
-          await runAdsgram(session.blockId);
-        } else if (session.provider === 'monetag') {
+        if (monetagFn && validPrewarmed) {
+          prewarmedSession = null;
+          activeSessionId = validPrewarmed.sessionId;
           el.watchBtn.textContent = 'Loading Monetag ad...';
-          await runMonetag(session.blockId);
+          // Call show_<zoneId>() synchronously inside click handler!
+          await invokeMonetagShow(monetagFn);
+          if (runId !== currentRunId) return;
         } else {
-          el.watchBtn.textContent = 'Playing test ad...';
-          await runTestSimulator(session.durationSeconds || INITIAL_CONFIG.adTestDurationSeconds);
+          el.watchBtn.textContent = 'Starting ad...';
+          const session = await apiPost('/api/ads/start', { initData });
+          if (runId !== currentRunId) return;
+          activeSessionId = session.sessionId;
+          applyStatus(session.status);
+          el.watchBtn.disabled = true;
+
+          if (session.provider === 'adsgram') {
+            el.watchBtn.textContent = 'Loading Adsgram ad...';
+            await runAdsgram(session.blockId);
+          } else if (session.provider === 'monetag') {
+            el.watchBtn.textContent = 'Loading Monetag ad...';
+            const showFn = await ensureMonetagFn(session.blockId);
+            if (runId !== currentRunId) return;
+            await invokeMonetagShow(showFn);
+          } else {
+            el.watchBtn.textContent = 'Playing test ad...';
+            await runTestSimulator(session.durationSeconds || INITIAL_CONFIG.adTestDurationSeconds);
+          }
+          if (runId !== currentRunId) return;
         }
 
         el.watchBtn.textContent = 'Verifying reward...';
         await claimReward(activeSessionId);
       } catch (err) {
+        if (runId !== currentRunId) return;
+        clearSlowAdTimers();
         el.adStage.classList.remove('visible');
-        showAlert('error', err.message || 'Ad was not completed. Please try again.');
-        if (err.data && err.data.status) {
+        const msg = (err && err.message) ? err.message : 'Ad could not be completed. No ads available or blocked by network.';
+        showAlert('error', msg);
+        if (err && err.data && err.data.status) {
           applyStatus(err.data.status);
         } else {
-          refreshStatus();
+          await refreshStatus();
         }
       } finally {
-        isBusy = false;
-        if (el.watchBtn.textContent === 'Starting ad...' || el.watchBtn.textContent === 'Verifying reward...') {
-          refreshStatus();
+        if (runId === currentRunId) {
+          clearSlowAdTimers();
+          isBusy = false;
+          if (
+            el.watchBtn.textContent === 'Starting ad...' ||
+            el.watchBtn.textContent === 'Loading Monetag ad...' ||
+            el.watchBtn.textContent === 'Loading Adsgram ad...' ||
+            el.watchBtn.textContent === 'Verifying reward...'
+          ) {
+            refreshStatus();
+          }
         }
       }
     }
@@ -587,6 +734,7 @@ export function renderRewardPage(settings = {}) {
       try {
         const data = await apiPost('/api/ads/status', { initData });
         applyStatus(data.status);
+        prewarmMonetagSession(data.status);
       } catch (err) {
         showAlert('error', err.message || 'Unable to verify your Telegram session.');
         el.statusLine.textContent = 'Please close and reopen from Telegram.';
@@ -610,6 +758,7 @@ export function renderRewardPage(settings = {}) {
       el.content.classList.remove('hidden');
 
       el.watchBtn.addEventListener('click', onWatchClick);
+      el.cancelAdBtn.addEventListener('click', cancelActiveAd);
       el.claimBtn.addEventListener('click', () => {
         if (activeSessionId) claimReward(activeSessionId);
       });
