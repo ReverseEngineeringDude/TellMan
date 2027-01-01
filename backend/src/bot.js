@@ -49,7 +49,11 @@ import {
 } from './collectionManager.js';
 import {
   extractLinksFromText,
-  uploadLinksBatchToCollection
+  extractLinksFromTextDocument,
+  isTextLinksDocument,
+  startBulkLinksUploadJob,
+  getActiveUploadJobs,
+  cancelUploadJob
 } from './collectionUploader.js';
 import { getFirestoreStatus } from './firebase.js';
 import { sendVideoToClient, broadcastVideo, getVideoConfig, setVideoConfig } from './videoManager.js';
@@ -1200,10 +1204,11 @@ ${escapeHtml(userMessageText || '(Media attached)')}
    • /protect_free [on|off] - Toggle saving lock on free videos (VIP always saves)
    • /reminders [on|off] - Toggle auto expiry reminders
    • /ads [on|off] - Toggle rewarded ads Mini App
-   • /new_collection [CODE] [Title] - Create a secret video collection (videos or CDN links)
+   • /new_collection [CODE] [Title] - Create a secret video collection (videos, links, or .txt file)
    • /collections - List &amp; manage secret collections
-   • /add_to_collection &lt;CODE&gt; - Append videos or CDN links (one per line)
-   • /add_links &lt;CODE&gt; (newline links) - Bulk upload direct CDN links to DB channel &amp; collection
+   • /add_to_collection &lt;CODE&gt; - Append videos, links, or a .txt file (unlimited links)
+   • /add_links &lt;CODE&gt; (newline links or .txt caption) - Bulk upload links safely to DB channel
+   • /col_jobs - View / stop active bulk upload jobs
    • /toggle_collection &lt;CODE&gt; | /del_collection &lt;CODE&gt;
    • /set_collection_access &lt;CODE&gt; &lt;all|vip&gt;
    • /broadcast_random - Send a random video to all clients
@@ -1345,7 +1350,39 @@ ${escapeHtml(userMessageText || '(Media attached)')}
       return processUserRequest(ctx, text);
     }
 
-    // 1d. Admin adding videos OR multi-line direct CDN links interactively to a secret collection
+    // 1d. Admin sending a .txt file with caption "/add_links CODE" or "/new_collection CODE [Title]"
+    if (isAdmin(ctx) && isTextLinksDocument(msg.document) && msg.caption) {
+      const cap = msg.caption.trim();
+      const addMatch = cap.match(/^\/(add_links|addlinks|add_to_collection|addcol)(?:@\w+)?\s+([A-Za-z0-9_-]{3,32})/i);
+      const newMatch = cap.match(/^\/(new_collection|newcol)(?:@\w+)?\s+([A-Za-z0-9_-]{3,32})(?:\s+([\s\S]+))?$/i);
+      if (addMatch) {
+        const targetCode = normalizeCollectionCode(addMatch[2]);
+        try {
+          const links = await extractLinksFromTextDocument(bot, msg.document);
+          if (links.length === 0) return ctx.reply('No valid http:// or https:// links found in that text file.');
+          return handleCollectionLinksUpload(ctx, targetCode, links, false, msg.document.file_name || 'links.txt');
+        } catch (err) {
+          return ctx.reply(`Could not read text file: ${escapeHtml(err.message)}`, { parse_mode: 'HTML' });
+        }
+      }
+      if (newMatch) {
+        const targetCode = normalizeCollectionCode(newMatch[2]);
+        const title = (newMatch[3] || '').trim() || `Collection ${targetCode}`;
+        const created = createCollection({ code: targetCode, title, createdBy: ctx.from.id });
+        if (!created.ok) {
+          return ctx.reply(escapeHtml(created.error), { parse_mode: 'HTML' });
+        }
+        try {
+          const links = await extractLinksFromTextDocument(bot, msg.document);
+          if (links.length === 0) return ctx.reply(`Collection <code>${targetCode}</code> created, but no valid links were found in the file.`, { parse_mode: 'HTML' });
+          return handleCollectionLinksUpload(ctx, targetCode, links, false, msg.document.file_name || 'links.txt');
+        } catch (err) {
+          return ctx.reply(`Collection <code>${targetCode}</code> created, but failed reading file: ${escapeHtml(err.message)}`, { parse_mode: 'HTML' });
+        }
+      }
+    }
+
+    // 1e. Admin adding videos, .txt link file, OR multi-line direct CDN links interactively to a secret collection
     if (isAdmin(ctx) && adminSession?.state === 'WAITING_COLLECTION_VIDEOS') {
       if (msg.text === '/cancel') {
         userSessions.delete(ctx.from.id);
@@ -1359,7 +1396,21 @@ ${escapeHtml(userMessageText || '(Media attached)')}
         return next();
       }
 
-      // A) Direct CDN links / Telegram post links (one per line)
+      // A) Text file (.txt) containing unlimited links (best for 100+ links!)
+      if (isTextLinksDocument(msg.document)) {
+        try {
+          await ctx.reply(`Reading links from <code>${escapeHtml(msg.document.file_name || 'links.txt')}</code>...`, { parse_mode: 'HTML' });
+          const links = await extractLinksFromTextDocument(bot, msg.document);
+          if (links.length === 0) {
+            return ctx.reply('No valid http:// or https:// links found in that text file. Send another .txt file or tap Done & Save.');
+          }
+          return handleCollectionLinksUpload(ctx, adminSession.code, links, true, msg.document.file_name || 'links.txt');
+        } catch (err) {
+          return ctx.reply(`Could not read text file: ${escapeHtml(err.message)}`, { parse_mode: 'HTML' });
+        }
+      }
+
+      // B) Direct CDN links / Telegram post links pasted as text (one per line)
       const colMedia = extractVideoMedia(msg);
       if (!colMedia) {
         const textToScan = msg.text || msg.caption || '';
@@ -1368,7 +1419,7 @@ ${escapeHtml(userMessageText || '(Media attached)')}
           return handleCollectionLinksUpload(ctx, adminSession.code, links, true);
         }
         return ctx.reply(
-          'Please send or forward a video file, or paste direct CDN video links (one per line).\nTap <b>Done &amp; Save</b> or send /cancel when finished.',
+          'Please send:\n• A <b>.txt file</b> containing all links (recommended for 100+ links)\n• A video file / forwarded video\n• Or short pasted CDN links (one per line)\n\nTap <b>Done &amp; Save</b> or send /cancel when finished.',
           { parse_mode: 'HTML' }
         );
       }
@@ -2020,68 +2071,111 @@ Tap below to open the rewards player:
   // ADMIN SECRET COLLECTIONS MANAGEMENT
   // ==========================================
 
-  const handleCollectionLinksUpload = async (ctx, rawCode, links, keepSessionButtons = false) => {
+  const handleCollectionLinksUpload = async (ctx, rawCode, links, keepSessionButtons = false, sourceName = null) => {
     const col = getCollectionByCode(rawCode);
     if (!col) {
       return ctx.reply('Collection not found. Check /collections.');
     }
     const dbChannelId = getConfiguredChannelId();
     const targetDesc = dbChannelId ? `DB channel (<code>${escapeHtml(dbChannelId)}</code>)` : 'admin chat';
+    const chatId = ctx.chat.id;
+    const fileLabel = sourceName ? ` from <code>${escapeHtml(sourceName)}</code>` : '';
+
     const progressMsg = await ctx.reply(
-      `Processing <b>${links.length}</b> link${links.length === 1 ? '' : 's'} for <b>${escapeHtml(col.title)}</b> (<code>${col.code}</code>)...\nUploading every video to ${targetDesc}.`,
+      `<b>Bulk Upload Started</b>\n\n` +
+      `• <b>Collection:</b> ${escapeHtml(col.title)} (<code>${col.code}</code>)\n` +
+      `• <b>Links Found:</b> <b>${links.length}</b>${fileLabel}\n` +
+      `• <b>Destination:</b> ${targetDesc}\n` +
+      `• <b>Pacing:</b> Safe rate-limit mode (retries automatically on 429)\n\n` +
+      `<i>This runs in the background — the bot stays responsive and you can resend the same .txt file anytime to resume skipped links.</i>`,
       { parse_mode: 'HTML' }
     );
 
-    const summary = await uploadLinksBatchToCollection(bot, links, {
+    const job = startBulkLinksUploadJob(bot, links, {
       dbChannelId,
       collectionCode: col.code,
       collectionTitle: col.title,
-      fallbackChatId: ctx.chat.id,
-      onProgress: async (done, total, partial) => {
-        if (total <= 3 || done === total || done % 2 === 0) {
-          await bot.telegram.editMessageText(
-            ctx.chat.id,
-            progressMsg.message_id,
-            undefined,
-            `Uploading to DB channel... (${done}/${total})\nUploaded: ${partial.uploaded} | Duplicates: ${partial.duplicates} | Failed: ${partial.failed}`
+      fallbackChatId: chatId,
+      onProgress: async (done, total, partial, _lastResult, activeJob) => {
+        const pct = Math.round((done / Math.max(total, 1)) * 100);
+        await bot.telegram.editMessageText(
+          chatId,
+          progressMsg.message_id,
+          undefined,
+          `<b>Uploading Collection Links (${pct}%)</b>\n\n` +
+          `• <b>Collection:</b> <code>${col.code}</code> (Job: <code>${activeJob.jobId}</code>)\n` +
+          `• <b>Progress:</b> ${done} / ${total}\n` +
+          `• <b>Uploaded:</b> ${partial.uploaded} | <b>Duplicates:</b> ${partial.duplicates} | <b>Failed:</b> ${partial.failed}`,
+          {
+            parse_mode: 'HTML',
+            ...Markup.inlineKeyboard([
+              [Markup.button.callback('Stop Upload', `admin_col_stop_job_${activeJob.jobId}`)]
+            ])
+          }
+        ).catch(() => {});
+      },
+      onComplete: async (summary, finishedJob) => {
+        const updatedCol = getCollectionByCode(col.code);
+        const totalNow = (updatedCol?.videos || []).length;
+        const failedItems = (summary.details || []).filter(d => !d.ok);
+        const heading = summary.cancelled ? 'Link Upload Stopped' : 'Link Upload Completed';
+
+        let report =
+          `<b>${heading}</b>\n\n` +
+          `• <b>Collection:</b> ${escapeHtml(col.title)} (<code>${col.code}</code>)\n` +
+          `• <b>Job ID:</b> <code>${finishedJob.jobId}</code>\n` +
+          `• <b>Total Links:</b> ${summary.total}\n` +
+          `• <b>Uploaded &amp; Added:</b> ${summary.uploaded}\n` +
+          `• <b>Duplicates Skipped:</b> ${summary.duplicates}\n` +
+          `• <b>Failed:</b> ${summary.failed}\n` +
+          `• <b>Collection Total Now:</b> <b>${totalNow}</b> video${totalNow === 1 ? '' : 's'}`;
+
+        if (summary.error) {
+          report += `\n• <b>Error:</b> ${escapeHtml(summary.error)}`;
+        }
+
+        if (failedItems.length > 0 && failedItems.length <= 8) {
+          const failedLines = failedItems.map(
+            (d, i) => `${i + 1}. <code>${escapeHtml(d.url.slice(0, 60))}</code>\n   <i>${escapeHtml(d.error || 'Failed')}</i>`
+          );
+          report += `\n\n<b>Failed Links:</b>\n${failedLines.join('\n')}`;
+        }
+
+        const extraOpts = keepSessionButtons
+          ? Markup.inlineKeyboard([
+              [
+                Markup.button.callback(`Done & Save (${totalNow})`, `admin_col_done_${col.code}`),
+                Markup.button.callback('Cancel', 'admin_col_cancel')
+              ]
+            ])
+          : {};
+
+        await bot.telegram.sendMessage(chatId, report, { parse_mode: 'HTML', ...extraOpts }).catch(() => {});
+
+        // If > 8 links failed, send them as a downloadable .txt file so nothing gets truncated!
+        if (failedItems.length > 8) {
+          const failedTxt = failedItems.map(d => `${d.url}  # ${d.error || 'Failed'}`).join('\n');
+          await bot.telegram.sendDocument(
+            chatId,
+            {
+              source: Buffer.from(failedTxt, 'utf8'),
+              filename: `failed_links_${col.code}.txt`
+            },
+            { caption: `${failedItems.length} failed link(s) from ${col.code}` }
           ).catch(() => {});
         }
       }
     });
 
-    const updatedCol = getCollectionByCode(col.code);
-    const totalNow = (updatedCol?.videos || []).length;
-    const failedLines = summary.details
-      .filter(d => !d.ok)
-      .slice(0, 8)
-      .map((d, i) => `${i + 1}. <code>${escapeHtml(d.url.slice(0, 60))}</code>\n   <i>${escapeHtml(d.error || 'Failed')}</i>`);
-
-    let report =
-      `<b>Link Upload Completed</b>\n\n` +
-      `• <b>Collection:</b> ${escapeHtml(col.title)} (<code>${col.code}</code>)\n` +
-      `• <b>Total Links:</b> ${summary.total}\n` +
-      `• <b>Uploaded &amp; Added:</b> ${summary.uploaded}\n` +
-      `• <b>Duplicates Skipped:</b> ${summary.duplicates}\n` +
-      `• <b>Failed:</b> ${summary.failed}\n` +
-      `• <b>Collection Total Now:</b> <b>${totalNow}</b> video${totalNow === 1 ? '' : 's'}`;
-
-    if (failedLines.length > 0) {
-      report += `\n\n<b>Failed Links:</b>\n${failedLines.join('\n')}`;
-      if (summary.failed > failedLines.length) {
-        report += `\n<i>...and ${summary.failed - failedLines.length} more failed.</i>`;
-      }
-    }
-
-    const extraOpts = keepSessionButtons
-      ? Markup.inlineKeyboard([
-          [
-            Markup.button.callback(`Done & Save (${totalNow})`, `admin_col_done_${col.code}`),
-            Markup.button.callback('Cancel', 'admin_col_cancel')
-          ]
-        ])
-      : {};
-
-    return ctx.reply(report, { parse_mode: 'HTML', ...extraOpts });
+    // Update initial progress message immediately with Stop button & ETA
+    await bot.telegram.editMessageReplyMarkup(
+      chatId,
+      progressMsg.message_id,
+      undefined,
+      Markup.inlineKeyboard([
+        [Markup.button.callback(`Stop Upload (${job.newCount} new, ~${job.estimatedMinutes}m)`, `admin_col_stop_job_${job.jobId}`)]
+      ]).reply_markup
+    ).catch(() => {});
   };
 
   const finishCollectionSession = async (ctx, session) => {
@@ -2125,8 +2219,11 @@ Tap below to open the rewards player:
       `<b>New Collection Created</b>\n\n` +
       `• <b>Title:</b> ${escapeHtml(created.collection.title)}\n` +
       `• <b>Secret Code:</b> <code>${code}</code>\n\n` +
-      `Now <b>send or forward videos</b> OR <b>paste direct CDN links (one per line)</b> to this chat.\n` +
-      `Every file and link will be uploaded to your DB channel and added to this collection.\n` +
+      `Now send any of the following:\n` +
+      `• A <b>.txt file</b> containing all links (recommended for 100+ / unlimited links)\n` +
+      `• Videos / forwarded videos\n` +
+      `• Short pasted CDN links (one per line)\n\n` +
+      `Every file and link is uploaded safely to your DB channel with automatic rate-limit protection.\n` +
       `When finished, tap <b>Done &amp; Save</b> (or send /done).`,
       {
         parse_mode: 'HTML',
@@ -2198,7 +2295,7 @@ Tap below to open the rewards player:
 
     userSessions.set(ctx.from.id, { state: 'WAITING_COLLECTION_VIDEOS', code });
     return ctx.reply(
-      `Send or forward videos <b>OR paste direct CDN links (one per line)</b> to append to <b>${escapeHtml(col.title)}</b> (<code>${code}</code>).\nCurrent videos: <b>${(col.videos || []).length}</b>.`,
+      `Send a <b>.txt file</b> (recommended for 100+ links), videos, OR short pasted CDN links to append to <b>${escapeHtml(col.title)}</b> (<code>${code}</code>).\nCurrent videos: <b>${(col.videos || []).length}</b>.`,
       {
         parse_mode: 'HTML',
         ...Markup.inlineKeyboard([
@@ -2227,6 +2324,29 @@ Tap below to open the rewards player:
       return ctx.reply('No valid http:// or https:// links found.');
     }
     return handleCollectionLinksUpload(ctx, code, links, false);
+  });
+
+  bot.command('col_jobs', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply('Admin only.');
+    const jobs = getActiveUploadJobs().filter(j => j.status === 'running');
+    if (jobs.length === 0) {
+      return ctx.reply('No active bulk upload jobs right now.');
+    }
+    let text = `<b>Active Bulk Upload Jobs (${jobs.length})</b>\n\n`;
+    const rows = [];
+    for (const j of jobs) {
+      text += `• <code>${j.jobId}</code> — <b>${j.collectionCode}</b>: ${j.done}/${j.total} (Uploaded: ${j.uploaded}, Dup: ${j.duplicates}, Failed: ${j.failed})\n`;
+      rows.push([Markup.button.callback(`Stop ${j.collectionCode} (${j.jobId.slice(0, 6)})`, `admin_col_stop_job_${j.jobId}`)]);
+    }
+    return ctx.reply(text, { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) });
+  });
+
+  bot.action(/^admin_col_stop_job_([a-f0-9]+)$/, async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    const job = cancelUploadJob(ctx.match[1]);
+    if (!job) return ctx.answerCbQuery('Job already finished');
+    await ctx.answerCbQuery('Stopping after current video...');
+    return ctx.reply(`Stopping job <code>${job.jobId}</code> (<b>${job.collectionCode}</b>) after the current upload finishes.`, { parse_mode: 'HTML' });
   });
 
   bot.command('toggle_collection', async (ctx) => {
@@ -2290,7 +2410,7 @@ Tap below to open the rewards player:
     userSessions.set(ctx.from.id, { state: 'WAITING_COLLECTION_VIDEOS', code });
     await ctx.answerCbQuery();
     return ctx.reply(
-      `Send or forward videos <b>OR paste direct CDN links (one per line)</b> to append to <b>${escapeHtml(col.title)}</b> (<code>${code}</code>). Current: <b>${(col.videos || []).length}</b>.`,
+      `Send a <b>.txt file</b> (recommended for 100+ links), videos, OR short pasted CDN links to append to <b>${escapeHtml(col.title)}</b> (<code>${code}</code>). Current: <b>${(col.videos || []).length}</b>.`,
       {
         parse_mode: 'HTML',
         ...Markup.inlineKeyboard([

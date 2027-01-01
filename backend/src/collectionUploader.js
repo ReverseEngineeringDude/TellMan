@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -7,8 +8,61 @@ import { addVideoToCollection, getCollectionByCode } from './collectionManager.j
 import { addChannelVideo } from './channelManager.js';
 
 const MAX_TELEGRAM_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB standard Bot API limit
+const MAX_TEXT_FILE_BYTES = 20 * 1024 * 1024; // 20 MB Telegram getFile limit
 const DOWNLOAD_TIMEOUT_MS = 60 * 1000;
+const BULK_CHANNEL_DELAY_MS = 3200; // ~18.7 msgs/min — safely under Telegram's 20/min same-channel limit
+const SMALL_BATCH_DELAY_MS = 1000;
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+// In-memory tracker for background bulk upload jobs
+const activeJobs = new Map();
+
+export function isTextLinksDocument(doc) {
+  if (!doc) return false;
+  const name = String(doc.file_name || '').toLowerCase();
+  const mime = String(doc.mime_type || '').toLowerCase();
+  return name.endsWith('.txt') || mime === 'text/plain';
+}
+
+/**
+ * Download a Telegram .txt document (via getFileLink) and extract all unique http/https links.
+ */
+export async function extractLinksFromTextDocument(bot, document) {
+  if (!document?.file_id) {
+    throw new Error('Missing document file_id.');
+  }
+  if (document.file_size && document.file_size > MAX_TEXT_FILE_BYTES) {
+    throw new Error('Text file exceeds Telegram 20 MB bot download limit.');
+  }
+
+  const fileLink = await bot.telegram.getFileLink(document.file_id);
+  const url = typeof fileLink === 'string' ? fileLink : fileLink?.href;
+  if (!url) {
+    throw new Error('Could not resolve download link for text file.');
+  }
+
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`Failed to download text file (HTTP ${res.status}).`);
+  }
+  const text = await res.text();
+  return extractLinksFromText(text);
+}
+
+export function getActiveUploadJobs() {
+  return Array.from(activeJobs.values());
+}
+
+export function getUploadJob(jobId) {
+  return activeJobs.get(String(jobId)) || null;
+}
+
+export function cancelUploadJob(jobId) {
+  const job = activeJobs.get(String(jobId));
+  if (!job || job.status !== 'running') return null;
+  job.cancelled = true;
+  return job;
+}
 
 /**
  * Extract unique http/https URLs from multi-line text (one per line or space-separated).
@@ -232,16 +286,35 @@ export async function downloadUrlToTempFile(rawUrl, options = {}) {
   }
 }
 
-async function sendWithRetry(fn) {
-  try {
-    return await fn();
-  } catch (err) {
-    const retryMs = getRetryAfterMs(err);
-    if (retryMs > 0) {
-      await sleep(retryMs);
+function isTransientNetworkError(err) {
+  const msg = String(err?.message || '').toLowerCase();
+  const code = String(err?.code || '').toUpperCase();
+  const status = Number(err?.response?.error_code || 0);
+  if ([500, 502, 503, 504].includes(status)) return true;
+  if (['ETIMEDOUT', 'ECONNRESET', 'EAI_AGAIN', 'ENOTFOUND', 'ECONNABORTED'].includes(code)) return true;
+  return msg.includes('etimedout') || msg.includes('econnreset') || msg.includes('fetch failed') || msg.includes('socket hang up') || msg.includes('bad gateway') || msg.includes('gateway time-out');
+}
+
+async function sendWithRetry(fn, maxRetries = 5) {
+  let attempt = 0;
+  while (true) {
+    try {
       return await fn();
+    } catch (err) {
+      attempt += 1;
+      const retryMs = getRetryAfterMs(err);
+      if (retryMs > 0 && attempt <= maxRetries) {
+        // Respect Telegram's exact retry_after + 2s safety buffer
+        await sleep(retryMs + 1000);
+        continue;
+      }
+      if (isTransientNetworkError(err) && attempt <= maxRetries) {
+        const backoffMs = Math.min(30000, 2000 * attempt);
+        await sleep(backoffMs);
+        continue;
+      }
+      throw err;
     }
-    throw err;
   }
 }
 
@@ -382,8 +455,9 @@ export async function uploadLinksBatchToCollection(bot, links, options = {}) {
     collectionTitle = '',
     fallbackChatId = null,
     onProgress = null,
-    delayMs = 600,
-    downloadFn = null
+    delayMs = links.length > 10 ? BULK_CHANNEL_DELAY_MS : SMALL_BATCH_DELAY_MS,
+    downloadFn = null,
+    shouldCancel = null
   } = options;
 
   const summary = {
@@ -391,10 +465,16 @@ export async function uploadLinksBatchToCollection(bot, links, options = {}) {
     uploaded: 0,
     duplicates: 0,
     failed: 0,
+    cancelled: false,
     details: []
   };
 
   for (let i = 0; i < links.length; i++) {
+    if (typeof shouldCancel === 'function' && shouldCancel()) {
+      summary.cancelled = true;
+      break;
+    }
+
     const url = links[i];
     const result = await uploadSingleLinkToDbChannel(bot, url, {
       dbChannelId,
@@ -419,10 +499,112 @@ export async function uploadLinksBatchToCollection(bot, links, options = {}) {
       await Promise.resolve(onProgress(i + 1, links.length, summary, result)).catch(() => {});
     }
 
-    if (i + 1 < links.length && delayMs > 0) {
+    // Do NOT sleep after skipping a duplicate (zero Telegram API call was made!)
+    const shouldSleep = result.status !== 'duplicate' && i + 1 < links.length && delayMs > 0;
+    if (shouldSleep) {
       await sleep(delayMs);
     }
   }
 
   return summary;
+}
+
+/**
+ * Start a non-blocking, rate-limit-safe background bulk upload job for 100+ / unlimited links.
+ * Returns the job object immediately so Telegraf polling is never stalled.
+ */
+export function startBulkLinksUploadJob(bot, links, options = {}) {
+  const {
+    dbChannelId,
+    collectionCode,
+    collectionTitle = '',
+    fallbackChatId = null,
+    delayMs = links.length > 10 ? BULK_CHANNEL_DELAY_MS : SMALL_BATCH_DELAY_MS,
+    downloadFn = null,
+    onProgress = null,
+    onComplete = null
+  } = options;
+
+  const jobId = crypto.randomBytes(6).toString('hex');
+  const existingCol = getCollectionByCode(collectionCode);
+  const existingUrls = new Set(
+    (existingCol?.videos || []).map(v => v.sourceUrl).filter(Boolean)
+  );
+  const newCount = links.filter(u => !existingUrls.has(u)).length;
+  const estimatedMinutes = Math.max(1, Math.ceil((newCount * Math.max(delayMs, 1000)) / 60000));
+
+  const job = {
+    jobId,
+    collectionCode: String(collectionCode || '').toUpperCase(),
+    collectionTitle,
+    total: links.length,
+    newCount,
+    done: 0,
+    uploaded: 0,
+    duplicates: 0,
+    failed: 0,
+    status: 'running',
+    cancelled: false,
+    delayMs,
+    estimatedMinutes,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    completionPromise: null
+  };
+
+  activeJobs.set(jobId, job);
+
+  let lastProgressAt = 0;
+  job.completionPromise = uploadLinksBatchToCollection(bot, links, {
+    dbChannelId,
+    collectionCode: job.collectionCode,
+    collectionTitle,
+    fallbackChatId,
+    delayMs,
+    downloadFn,
+    shouldCancel: () => job.cancelled,
+    onProgress: async (done, total, partial, lastResult) => {
+      job.done = done;
+      job.uploaded = partial.uploaded;
+      job.duplicates = partial.duplicates;
+      job.failed = partial.failed;
+
+      const now = Date.now();
+      const shouldNotify = done === total || done % 10 === 0 || (now - lastProgressAt) >= 20000;
+      if (shouldNotify && typeof onProgress === 'function') {
+        lastProgressAt = now;
+        await Promise.resolve(onProgress(done, total, partial, lastResult, job)).catch(() => {});
+      }
+    }
+  })
+    .then(async (summary) => {
+      job.status = summary.cancelled ? 'cancelled' : 'completed';
+      job.finishedAt = new Date().toISOString();
+      job.summary = summary;
+      if (typeof onComplete === 'function') {
+        await Promise.resolve(onComplete(summary, job)).catch(() => {});
+      }
+      // Remove completed job after 10 minutes to free memory
+      setTimeout(() => activeJobs.delete(jobId), 10 * 60 * 1000).unref?.();
+      return summary;
+    })
+    .catch(async (err) => {
+      job.status = 'failed';
+      job.error = err?.message || 'Unexpected job failure.';
+      job.finishedAt = new Date().toISOString();
+      if (typeof onComplete === 'function') {
+        await Promise.resolve(onComplete({
+          total: job.total,
+          uploaded: job.uploaded,
+          duplicates: job.duplicates,
+          failed: job.failed,
+          cancelled: false,
+          error: job.error,
+          details: []
+        }, job)).catch(() => {});
+      }
+      setTimeout(() => activeJobs.delete(jobId), 10 * 60 * 1000).unref?.();
+    });
+
+  return job;
 }

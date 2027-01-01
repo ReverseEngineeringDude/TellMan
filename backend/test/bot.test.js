@@ -377,22 +377,32 @@ assert.ok(postExpireCheck.expiredSent >= 1, 'Should send expired notice after pa
 assert.ok(reminderMessages.some(m => m.chatId === '55443322' && m.text.includes('Expired')));
 console.log('✅ Test 20 Passed: Auto expiry reminders notify before & after expiry without duplicates');
 
-// Test 21: 24-hour Free Limit Wait & Automatic Refresh
-const { incrementFreeVideoUsed, getBotSettings, getStarsPrice, getFreeVideosLimit, getAdminChatId, getConfiguredChannelId, findClientByIdentifier, getClientPaymentSummary } = await import('../src/storage.js');
+// Test 21: Daily 12:00 AM Midnight Reset (IST / Asia/Kolkata) instead of rolling 24h
+const { incrementFreeVideoUsed, getBotSettings, getStarsPrice, getFreeVideosLimit, getAdminChatId, getConfiguredChannelId, findClientByIdentifier, getClientPaymentSummary, getDayKey, getNextMidnightMs } = await import('../src/storage.js');
 const { buildVideoCaptionForUser } = await import('../src/channelManager.js');
 const prevSettingsSnapshot = getBotSettings();
-updateBotSettings({ freeVideosLimit: 1 });
-const t0 = Date.now();
-incrementFreeVideoUsed(44332211, t0);
-const blockedNow = canUserAccessVideo(44332211, t0 + 10 * 60 * 1000);
-assert.strictEqual(blockedNow.allowed, false, 'Free user should be blocked after hitting daily limit');
-assert.strictEqual(blockedNow.reason, 'subscription_required');
-assert.ok(blockedNow.remainingWaitMs > 23 * 3600 * 1000, 'Should include remaining wait time before 24h reset');
+updateBotSettings({ freeVideosLimit: 1, dailyResetTimezone: 'Asia/Kolkata' });
 
-const refreshedAfter24h = canUserAccessVideo(44332211, t0 + 24 * 60 * 60 * 1000 + 1000);
-assert.strictEqual(refreshedAfter24h.allowed, true, 'Free user limit should refresh after 24 hours');
-assert.strictEqual(refreshedAfter24h.reason, 'free_trial');
-console.log('✅ Test 21 Passed: Free user limit enforces 24-hour wait and refreshes automatically after 24h');
+// 2026-12-28 23:30:00 IST == 2026-12-28T18:00:00.000Z
+const tLateNightIst = Date.parse('2026-12-28T18:00:00.000Z');
+const tBeforeMidnightIst = Date.parse('2026-12-28T18:15:00.000Z'); // 23:45 IST (15m before reset)
+const tAfterMidnightIst = Date.parse('2026-12-28T18:30:01.000Z');  // 00:00:01 IST next day (reset!)
+
+assert.strictEqual(getDayKey(tLateNightIst, 'Asia/Kolkata'), '2026-12-28');
+assert.strictEqual(getDayKey(tAfterMidnightIst, 'Asia/Kolkata'), '2026-12-29');
+assert.strictEqual(getNextMidnightMs(tBeforeMidnightIst, 'Asia/Kolkata'), Date.parse('2026-12-28T18:30:00.000Z'));
+
+incrementFreeVideoUsed(44332211, tLateNightIst);
+const blockedNow = canUserAccessVideo(44332211, tBeforeMidnightIst);
+assert.strictEqual(blockedNow.allowed, false, 'Free user should be blocked after hitting daily limit before midnight');
+assert.strictEqual(blockedNow.reason, 'subscription_required');
+assert.strictEqual(blockedNow.remainingWaitMs, 15 * 60 * 1000, 'Remaining wait must be exactly 15m until 12:00 AM IST');
+
+const refreshedAfterMidnight = canUserAccessVideo(44332211, tAfterMidnightIst);
+assert.strictEqual(refreshedAfterMidnight.allowed, true, 'Free user limit must reset at 12:00 AM IST (not 24h later)');
+assert.strictEqual(refreshedAfterMidnight.reason, 'free_trial');
+assert.strictEqual(refreshedAfterMidnight.remainingFree, 1);
+console.log('✅ Test 21 Passed: Free user limit resets at 12:00 AM (Asia/Kolkata), not rolling 24h');
 
 // Test 22: Premium Save/Forward Notice Caption on Videos
 const freeCap = buildVideoCaptionForUser(44332211, 'Sample Title');
@@ -602,6 +612,14 @@ const overCap = createAdSession(22110099, adT0 + 90000);
 assert.strictEqual(overCap.ok, false, 'Exceeding maxAdRewardsPerDay must be blocked');
 assert.strictEqual(overCap.code, 'daily_limit_reached');
 
+// Verify daily ad reward cap resets right at 12:00 AM IST even if last ad was shortly before midnight
+const lateAdStatus = getAdRewardStatus(22110099, Date.parse('2026-12-28T18:29:00.000Z')); // 23:59 IST
+assert.ok(lateAdStatus.resetAt, 'adStatus must include resetAt ISO timestamp');
+const nextDayStartMs = Date.parse(lateAdStatus.resetAt) + 1000;
+const nextDayAdStatus = getAdRewardStatus(22110099, nextDayStartMs);
+assert.strictEqual(nextDayAdStatus.usedToday, 0, 'Ad daily counter must reset to 0 right after 12:00 AM');
+assert.strictEqual(nextDayAdStatus.remainingToday, 2, 'Full daily ad rewards must be available after 12:00 AM');
+
 updateBotSettings({ adProvider: 'adsgram', adBlockId: '' });
 const missingBlock = createAdSession(22110099, adT0 + 25 * 60 * 60 * 1000);
 assert.strictEqual(missingBlock.ok, false, 'Adsgram without adBlockId must fail cleanly');
@@ -639,6 +657,331 @@ assert.ok(monetagHtml.includes('MONETAG'), 'Monetag badge must appear');
 assert.ok(monetagHtml.includes('data-zone="8888" data-sdk="show_8888"'), 'Monetag SDK head tag must match zone ID');
 console.log('✅ Test 31 Passed: Mini App /reward page renders test, adsgram, and monetag modes');
 
+// Test 32: Secret collections CRUD, dedupe, case-insensitive lookup, validation & Firestore sync
+const {
+  createCollection,
+  addVideoToCollection,
+  getCollectionByCode,
+  validateCollectionAccess,
+  setCollectionActive,
+  deleteCollection,
+  sendCollectionToUser,
+  loadCollectionsFromFirestore
+} = await import('../src/collectionManager.js');
+const {
+  getUserVideoAllowance,
+  consumeUserVideoAllowance,
+  grantAdRewardBonus
+} = await import('../src/storage.js');
+
+const collectionsJsonPath = path.join(__dirname, '../data/collections.json');
+const savedCollectionsRaw = fs.existsSync(collectionsJsonPath)
+  ? fs.readFileSync(collectionsJsonPath, 'utf8')
+  : null;
+
+deleteCollection('TESTPACK1');
+const colCreated = createCollection({ code: 'testpack1', title: 'Test Pack', createdBy: '1296727385' });
+assert.strictEqual(colCreated.ok, true, 'Collection should be created');
+assert.strictEqual(colCreated.collection.code, 'TESTPACK1', 'Code must be normalized to uppercase');
+if (colCreated.syncPromise) await colCreated.syncPromise;
+
+for (let i = 1; i <= 12; i++) {
+  const addRes = addVideoToCollection('testpack1', {
+    fileId: `FILE_COL_${i}`,
+    fileUniqueId: `UNIQ_COL_${i}`,
+    caption: `Clip ${i}`
+  });
+  assert.strictEqual(addRes.added, true);
+  if (addRes.syncPromise) await addRes.syncPromise;
+}
+const dupCol = addVideoToCollection('TESTPACK1', { fileId: 'FILE_COL_1', fileUniqueId: 'UNIQ_COL_1' });
+assert.strictEqual(dupCol.added, false, 'Duplicate video in collection must be skipped');
+assert.strictEqual(getCollectionByCode('testpack1').videos.length, 12);
+
+assert.strictEqual(validateCollectionAccess('testpack1').ok, true);
+assert.strictEqual(validateCollectionAccess('NOPE999').ok, false);
+setCollectionActive('TESTPACK1', false);
+assert.strictEqual(validateCollectionAccess('TESTPACK1').ok, false, 'Paused collection must be rejected');
+setCollectionActive('TESTPACK1', true);
+
+await loadCollectionsFromFirestore();
+assert.strictEqual(getCollectionByCode('TESTPACK1').videos.length, 12, 'Collection must persist after Firestore reload');
+console.log('✅ Test 32 Passed: Secret collection CRUD, dedupe, validation, and Firestore sync work');
+
+// Test 33: sendCollectionToUser batching (10 + 2) & fallback to sendVideo on batch failure
+const groupCalls = [];
+const singleCalls = [];
+const mockColBot = {
+  telegram: {
+    sendChatAction: async () => true,
+    sendMediaGroup: async (chatId, media, opts) => {
+      groupCalls.push({ chatId, count: media.length, protect: opts.protect_content });
+      return media.map((_, idx) => ({ message_id: idx + 1 }));
+    },
+    sendVideo: async (chatId, fileId, opts) => {
+      singleCalls.push({ chatId, fileId, protect: opts.protect_content });
+      return { message_id: 999 };
+    }
+  }
+};
+
+const fullVipRes = await sendCollectionToUser(mockColBot, 99887766, getCollectionByCode('TESTPACK1'), {
+  batchDelayMs: 0,
+  singleDelayMs: 0,
+  trackClaim: false
+});
+assert.strictEqual(fullVipRes.sent, 12, 'VIP should receive all 12 videos');
+assert.strictEqual(fullVipRes.lockedRemaining, 0);
+assert.strictEqual(groupCalls.length, 2, '12 videos should split into 2 media groups');
+assert.strictEqual(groupCalls[0].count, 10);
+assert.strictEqual(groupCalls[1].count, 2);
+assert.strictEqual(groupCalls[0].protect, false, 'VIP content protection must be false');
+
+// Test fallback to individual sendVideo when sendMediaGroup throws
+const fallbackBot = {
+  telegram: {
+    sendChatAction: async () => true,
+    sendMediaGroup: async () => { throw new Error('GROUP_FAILED'); },
+    sendVideo: async (chatId, fileId, opts) => {
+      singleCalls.push({ chatId, fileId, protect: opts.protect_content });
+      if (fileId === 'FILE_COL_2') throw new Error('BAD_FILE');
+      return { message_id: 1 };
+    }
+  }
+};
+singleCalls.length = 0;
+const fbRes = await sendCollectionToUser(fallbackBot, 99887766, getCollectionByCode('TESTPACK1'), {
+  maxVideos: 3,
+  batchDelayMs: 0,
+  singleDelayMs: 0,
+  trackClaim: false
+});
+assert.strictEqual(fbRes.sent, 2, 'Fallback should deliver valid videos while skipping broken fileId');
+assert.strictEqual(fbRes.failed, 1);
+assert.strictEqual(fbRes.lockedRemaining, 10);
+console.log('✅ Test 33 Passed: Collection batching (10/album), protection flag, and fallback work');
+
+// Test 34: Free user only receives free limit count videos from collection + exact remaining tracking
+updateBotSettings({ freeVideosLimit: 3, protectFreeVideos: true });
+registerClient({ id: 11223344, first_name: 'ColFreeUser', username: 'colfree' });
+
+const freeAllowBefore = getUserVideoAllowance(11223344);
+assert.strictEqual(freeAllowBefore.isSubscribed, false);
+assert.strictEqual(freeAllowBefore.remainingFree, 3);
+assert.strictEqual(freeAllowBefore.totalAvailable, 3);
+
+groupCalls.length = 0;
+const partialRes = await sendCollectionToUser(mockColBot, 11223344, getCollectionByCode('TESTPACK1'), {
+  maxVideos: freeAllowBefore.totalAvailable,
+  batchDelayMs: 0,
+  singleDelayMs: 0,
+  trackClaim: true
+});
+assert.strictEqual(partialRes.sent, 3, 'Free user must ONLY receive their free limit count (3), NOT all 12');
+assert.strictEqual(partialRes.lockedRemaining, 9, 'Must accurately report 9 videos left locked in collection');
+assert.strictEqual(groupCalls[0].count, 3);
+assert.strictEqual(groupCalls[0].protect, true, 'Free user videos must have protect_content: true');
+
+const consumed1 = await consumeUserVideoAllowance(11223344, partialRes.sent);
+assert.strictEqual(consumed1.freeConsumed, 3);
+assert.strictEqual(consumed1.bonusConsumed, 0);
+
+const freeAllowAfter = getUserVideoAllowance(11223344);
+assert.strictEqual(freeAllowAfter.remainingFree, 0, 'Free user must have 0 free videos left today');
+assert.strictEqual(freeAllowAfter.totalAvailable, 0);
+
+// Grant 2 bonus videos via ad reward and verify allowance allows exactly 2 more & consumes bonus
+grantAdRewardBonus(11223344, 2);
+const bonusAllow = getUserVideoAllowance(11223344);
+assert.strictEqual(bonusAllow.remainingFree, 0);
+assert.strictEqual(bonusAllow.remainingBonus, 2);
+assert.strictEqual(bonusAllow.totalAvailable, 2);
+const consumed2 = await consumeUserVideoAllowance(11223344, 2);
+assert.strictEqual(consumed2.freeConsumed, 0);
+assert.strictEqual(consumed2.bonusConsumed, 2);
+assert.strictEqual(getUserVideoAllowance(11223344).totalAvailable, 0);
+console.log('✅ Test 34 Passed: Free user collection cap, locked count, and atomic allowance deduction work');
+
+// Test 35: Direct CDN link extraction, SSRF guard, and Telegram post link parser
+const {
+  extractLinksFromText,
+  isSafePublicUrl,
+  parseTelegramPostLink,
+  uploadLinksBatchToCollection
+} = await import('../src/collectionUploader.js');
+
+const multiLineText = `
+  https://cdn.example.com/clip1.mp4
+  https://cdn.example.com/clip2.mp4,
+  duplicate: https://cdn.example.com/clip1.mp4
+  https://t.me/c/3865751619/42
+  https://t.me/publicchan/99)
+`;
+const parsedLinks = extractLinksFromText(multiLineText);
+assert.strictEqual(parsedLinks.length, 4, 'Must extract 4 unique clean links across lines');
+assert.strictEqual(parsedLinks[1], 'https://cdn.example.com/clip2.mp4', 'Trailing comma must be stripped');
+assert.strictEqual(parsedLinks[3], 'https://t.me/publicchan/99', 'Trailing paren must be stripped');
+
+assert.strictEqual(isSafePublicUrl('https://cdn.example.com/video.mp4').safe, true);
+assert.strictEqual(isSafePublicUrl('http://localhost:3000/a.mp4').safe, false);
+assert.strictEqual(isSafePublicUrl('http://127.0.0.1/a.mp4').safe, false);
+assert.strictEqual(isSafePublicUrl('http://192.168.1.5/a.mp4').safe, false);
+assert.strictEqual(isSafePublicUrl('http://10.0.0.1/a.mp4').safe, false);
+assert.strictEqual(isSafePublicUrl('http://169.254.169.254/latest/meta-data').safe, false);
+assert.strictEqual(isSafePublicUrl('file:///etc/passwd').safe, false);
+
+assert.deepStrictEqual(parseTelegramPostLink('https://t.me/c/3865751619/42'), { chatId: '-1003865751619', messageId: 42 });
+assert.deepStrictEqual(parseTelegramPostLink('https://t.me/publicchan/99'), { chatId: '@publicchan', messageId: 99 });
+assert.strictEqual(parseTelegramPostLink('https://cdn.example.com/video.mp4'), null);
+console.log('✅ Test 35 Passed: Link extraction, SSRF protection, and Telegram link parser work');
+
+// Test 36: Batch CDN link upload into DB channel + stream fallback + duplicate skip
+deleteCollection('CDNPACK1');
+const cdnCol = createCollection({ code: 'CDNPACK1', title: 'CDN Pack', createdBy: '1296727385' });
+if (cdnCol.syncPromise) await cdnCol.syncPromise;
+
+const dbUploads = [];
+let cleanedUpTemp = false;
+const mockUploadBot = {
+  telegram: {
+    sendVideo: async (chatId, source, opts) => {
+      dbUploads.push({ kind: typeof source === 'string' ? 'url' : 'stream', chatId, source, caption: opts.caption });
+      if (source === 'https://cdn.example.com/big.mp4') {
+        throw new Error('Bad Request: failed to get HTTP URL content');
+      }
+      const idSuffix = typeof source === 'string' ? source.slice(-8) : 'STREAMED';
+      return {
+        message_id: 1000 + dbUploads.length,
+        caption: opts.caption || '',
+        video: {
+          file_id: `TG_FID_${idSuffix}`,
+          file_unique_id: `TG_UID_${idSuffix}`,
+          duration: 12
+        }
+      };
+    },
+    forwardMessage: async (chatId, fromChatId, messageId) => {
+      dbUploads.push({ kind: 'forward', chatId, fromChatId, messageId });
+      return {
+        message_id: 2000,
+        caption: 'Forwarded',
+        video: {
+          file_id: 'TG_FID_FWD42',
+          file_unique_id: 'TG_UID_FWD42',
+          duration: 20
+        }
+      };
+    }
+  }
+};
+
+const batchLinks = [
+  'https://cdn.example.com/one.mp4',
+  'https://cdn.example.com/big.mp4',
+  'https://t.me/c/3865751619/42',
+  'http://127.0.0.1/blocked.mp4'
+];
+const batchRes = await uploadLinksBatchToCollection(mockUploadBot, batchLinks, {
+  dbChannelId: '-1003865751619',
+  collectionCode: 'CDNPACK1',
+  collectionTitle: 'CDN Pack',
+  delayMs: 0,
+  downloadFn: async () => ({
+    filePath: '/tmp/fake_video.mp4',
+    sizeBytes: 1024,
+    cleanup: () => { cleanedUpTemp = true; }
+  })
+});
+
+assert.strictEqual(batchRes.total, 4);
+assert.strictEqual(batchRes.uploaded, 3, 'Should upload direct URL, stream-fallback URL, and Telegram link');
+assert.strictEqual(batchRes.failed, 1, 'Private localhost URL must be blocked');
+assert.strictEqual(cleanedUpTemp, true, 'Temp downloaded file must always be cleaned up');
+assert.strictEqual(getCollectionByCode('CDNPACK1').videos.length, 3);
+assert.ok(dbUploads.every(u => String(u.chatId) === '-1003865751619'), 'All uploads must target DB channel');
+
+// Re-running same direct link must skip duplicate without uploading again
+const prevUploadsLen = dbUploads.length;
+const dupBatch = await uploadLinksBatchToCollection(mockUploadBot, ['https://cdn.example.com/one.mp4'], {
+  dbChannelId: '-1003865751619',
+  collectionCode: 'CDNPACK1',
+  delayMs: 0
+});
+assert.strictEqual(dupBatch.duplicates, 1);
+assert.strictEqual(dbUploads.length, prevUploadsLen, 'Duplicate sourceUrl must not re-upload to DB channel');
+console.log('✅ Test 36 Passed: Multi-line CDN links upload to DB channel with stream fallback & dedupe');
+
+// Test 37: .txt document detection, 429 retry handling, background bulk job & cancellation
+const {
+  isTextLinksDocument,
+  startBulkLinksUploadJob,
+  cancelUploadJob
+} = await import('../src/collectionUploader.js');
+
+assert.strictEqual(isTextLinksDocument({ file_name: 'links.txt', mime_type: 'text/plain' }), true);
+assert.strictEqual(isTextLinksDocument({ file_name: 'BATCH.TXT', mime_type: 'application/octet-stream' }), true);
+assert.strictEqual(isTextLinksDocument({ file_name: 'movie.mp4', mime_type: 'video/mp4' }), false);
+
+deleteCollection('BULKTXT1');
+const bulkCol = createCollection({ code: 'BULKTXT1', title: 'Bulk TXT Pack', createdBy: '1296727385' });
+if (bulkCol.syncPromise) await bulkCol.syncPromise;
+
+let retried429Once = false;
+const bulkMockBot = {
+  telegram: {
+    sendVideo: async (_chatId, source, opts) => {
+      if (source === 'https://cdn.example.com/v2.mp4' && !retried429Once) {
+        retried429Once = true;
+        const err = new Error('Too Many Requests: retry after 0');
+        err.response = { error_code: 429, parameters: { retry_after: 0.01 } };
+        throw err;
+      }
+      return {
+        message_id: Math.floor(Math.random() * 100000),
+        caption: opts.caption || '',
+        video: { file_id: `BFID_${source.slice(-6)}`, file_unique_id: `BUID_${source.slice(-6)}`, duration: 5 }
+      };
+    }
+  }
+};
+
+const manyLinks = Array.from({ length: 12 }, (_, idx) => `https://cdn.example.com/v${idx + 1}.mp4`);
+let completedSummary = null;
+const job = startBulkLinksUploadJob(bulkMockBot, manyLinks, {
+  dbChannelId: '-1003865751619',
+  collectionCode: 'BULKTXT1',
+  collectionTitle: 'Bulk TXT Pack',
+  delayMs: 0,
+  onComplete: (summary) => { completedSummary = summary; }
+});
+assert.ok(job.jobId, 'Bulk job must return jobId immediately (non-blocking)');
+await job.completionPromise;
+assert.strictEqual(retried429Once, true, 'Must retry automatically on Telegram 429');
+assert.strictEqual(completedSummary.uploaded, 12, 'All 12 links must upload without error');
+assert.strictEqual(completedSummary.failed, 0);
+assert.strictEqual(getCollectionByCode('BULKTXT1').videos.length, 12);
+
+// Verify re-running same list skips all 12 as duplicates instantly (resumable!)
+const resumeJob = startBulkLinksUploadJob(bulkMockBot, manyLinks, {
+  dbChannelId: '-1003865751619',
+  collectionCode: 'BULKTXT1',
+  delayMs: 0
+});
+const resumeSummary = await resumeJob.completionPromise;
+assert.strictEqual(resumeSummary.duplicates, 12, 'Resending same .txt must resume cleanly by skipping duplicates');
+assert.strictEqual(resumeSummary.uploaded, 0);
+
+// Verify cancelUploadJob stops a running job cleanly
+const cancelJob = startBulkLinksUploadJob(bulkMockBot, ['https://cdn.example.com/c1.mp4', 'https://cdn.example.com/c2.mp4'], {
+  dbChannelId: '-1003865751619',
+  collectionCode: 'BULKTXT1',
+  delayMs: 50
+});
+cancelUploadJob(cancelJob.jobId);
+const cancelSummary = await cancelJob.completionPromise;
+assert.strictEqual(cancelSummary.cancelled, true, 'Cancelled job must report cancelled: true');
+console.log('✅ Test 37 Passed: .txt mode, background bulk queue, 429 retry, resume, and cancel work');
+
 updateBotSettings(prevSettingsSnapshot);
 
 // Clean up temporary test artifacts (wait for async writes before deleting)
@@ -649,8 +992,17 @@ if (isFirestoreEnabled()) {
   await db.collection('clients').doc('44332211').delete().catch(() => {});
   await db.collection('clients').doc('33221100').delete().catch(() => {});
   await db.collection('clients').doc('22110099').delete().catch(() => {});
+  await db.collection('clients').doc('11223344').delete().catch(() => {});
+  await db.collection('collections').doc('TESTPACK1').delete().catch(() => {});
+  await db.collection('collections').doc('CDNPACK1').delete().catch(() => {});
+  await db.collection('collections').doc('BULKTXT1').delete().catch(() => {});
   await db.collection('payments').doc('test_expiry_soon_charge').delete().catch(() => {});
   await db.collection('settings').doc('bot').set(prevSettingsSnapshot, { merge: true }).catch(() => {});
+}
+if (savedCollectionsRaw !== null) {
+  fs.writeFileSync(collectionsJsonPath, savedCollectionsRaw, 'utf8');
+} else if (fs.existsSync(collectionsJsonPath)) {
+  fs.writeFileSync(collectionsJsonPath, JSON.stringify({}, null, 2), 'utf8');
 }
 fs.writeFileSync(clientsJsonPath, savedClientsRaw, 'utf8');
 fs.writeFileSync(paymentsPath, savedPaymentsRaw, 'utf8');

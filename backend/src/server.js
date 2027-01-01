@@ -34,6 +34,7 @@ import { isFirestoreEnabled, getFirestoreStatus } from './firebase.js';
 import { renderHealthPage } from './healthPage.js';
 import { getChannels, getChannel, setChannelStatus } from './channelRegistry.js';
 import { broadcastMessageToAll } from './broadcastManager.js';
+import { getCollectionCount } from './collectionManager.js';
 
 export function createServer(bot) {
   const app = express();
@@ -63,6 +64,7 @@ export function createServer(bot) {
       },
       database: getFirestoreStatus(),
       channelVideosCount: getChannelVideoCount(),
+      collectionsCount: getCollectionCount(),
       channels: {
         total: allChannels.length,
         active: activeChannels.length,
@@ -221,7 +223,8 @@ export function createServer(bot) {
       'maxAdRewardsPerDay',
       'adCooldownSeconds',
       'adTestDurationSeconds',
-      'miniAppUrl'
+      'miniAppUrl',
+      'dailyResetTimezone'
     ];
     const patch = {};
     for (const key of allowed) {
