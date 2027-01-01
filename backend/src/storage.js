@@ -1236,7 +1236,7 @@ export async function canUserAccessVideoAsync(chatId, nowMs = Date.now()) {
 }
 
 /**
- * Determine if user can watch video (subscription or free trial with 24h refresh)
+ * Determine if user can watch video (subscription or free trial with 12:00 AM reset)
  */
 export function canUserAccessVideo(chatId, nowMs = Date.now()) {
   if (isUserBanned(chatId)) {
@@ -1251,6 +1251,138 @@ export function canUserAccessVideo(chatId, nowMs = Date.now()) {
   const result = evaluateFreeTrialAccess(chatId, status, nowMs);
   delete result.syncPromise;
   return result;
+}
+
+/**
+ * Compute how many videos a user is allowed to receive right now (used by /collection).
+ * - VIP / Admin: unlimited (`Infinity`).
+ * - Free user: remaining daily free limit + earned ad-bonus videos.
+ */
+function buildAllowanceResult(chatId, status, access, nowMs = Date.now()) {
+  if (access.reason === 'banned') {
+    return {
+      allowed: false,
+      reason: 'banned',
+      isSubscribed: false,
+      isUnlimited: false,
+      remainingFree: 0,
+      remainingBonus: 0,
+      totalAvailable: 0,
+      remainingWaitMs: 0,
+      adStatus: null,
+      status
+    };
+  }
+  if (status.isSubscribed) {
+    return {
+      allowed: true,
+      reason: 'subscribed',
+      isSubscribed: true,
+      isUnlimited: true,
+      remainingFree: Infinity,
+      remainingBonus: Infinity,
+      totalAvailable: Infinity,
+      remainingWaitMs: 0,
+      adStatus: null,
+      status
+    };
+  }
+  const client = getClient(chatId) || {};
+  const remainingFree = access.allowed && access.reason === 'free_trial'
+    ? Math.max(0, Number(access.remainingFree) || 0)
+    : 0;
+  const remainingBonus = Math.max(0, Number(client.bonusVideos) || 0);
+  const totalAvailable = remainingFree + remainingBonus;
+  const tz = getDailyResetTimezone();
+  const nextMidnightMs = getNextMidnightMs(nowMs, tz);
+
+  return {
+    allowed: totalAvailable > 0,
+    reason: access.reason,
+    isSubscribed: false,
+    isUnlimited: false,
+    remainingFree,
+    remainingBonus,
+    totalAvailable,
+    remainingWaitMs: access.remainingWaitMs !== undefined ? access.remainingWaitMs : Math.max(0, nextMidnightMs - nowMs),
+    resetAt: access.resetAt || new Date(nextMidnightMs).toISOString(),
+    adStatus: getAdRewardStatus(chatId, nowMs),
+    status
+  };
+}
+
+export function getUserVideoAllowance(chatId, nowMs = Date.now()) {
+  const access = canUserAccessVideo(chatId, nowMs);
+  return buildAllowanceResult(chatId, access.status || { isSubscribed: false }, access, nowMs);
+}
+
+export async function getUserVideoAllowanceAsync(chatId, nowMs = Date.now()) {
+  const access = await canUserAccessVideoAsync(chatId, nowMs);
+  return buildAllowanceResult(chatId, access.status || { isSubscribed: false }, access, nowMs);
+}
+
+/**
+ * Atomically consume `count` delivered videos from a free user's allowance:
+ * consumes daily free quota first, then ad-reward bonus videos.
+ */
+export function consumeUserVideoAllowance(chatId, count, nowMs = Date.now()) {
+  const toConsume = Math.max(0, Math.floor(Number(count) || 0));
+  if (toConsume <= 0) {
+    return Promise.resolve({ freeConsumed: 0, bonusConsumed: 0 });
+  }
+
+  const sub = getSubscriptionStatus(chatId);
+  if (sub.isSubscribed || sub.isAdmin) {
+    return Promise.resolve({ freeConsumed: 0, bonusConsumed: 0 });
+  }
+
+  const clients = readJsonFile(CLIENTS_FILE, {});
+  const idStr = String(chatId);
+  const client = clients[idStr];
+  if (!client) {
+    return Promise.resolve({ freeConsumed: 0, bonusConsumed: 0 });
+  }
+
+  const tz = getDailyResetTimezone();
+  const todayKey = getDayKey(nowMs, tz);
+  const nowIso = new Date(nowMs).toISOString();
+  const freeLimit = getFreeVideosLimit();
+
+  const prevStartMs = client.freeTrialWindowStart ? new Date(client.freeTrialWindowStart).getTime() : 0;
+  if (!prevStartMs || getDayKey(prevStartMs, tz) !== todayKey) {
+    client.freeTrialWindowStart = nowIso;
+    client.freeVideosUsed = 0;
+  }
+
+  const freeUsed = Math.max(0, Number(client.freeVideosUsed) || 0);
+  const freeLeft = Math.max(0, freeLimit - freeUsed);
+  const freeConsumed = Math.min(freeLeft, toConsume);
+  const remainingAfterFree = toConsume - freeConsumed;
+
+  const bonusLeft = Math.max(0, Number(client.bonusVideos) || 0);
+  const bonusConsumed = Math.min(bonusLeft, remainingAfterFree);
+
+  const patch = { id: client.id };
+  if (freeConsumed > 0) {
+    client.freeVideosUsed = freeUsed + freeConsumed;
+    client.freeTrialUpdatedAt = nowIso;
+    patch.freeVideosUsed = client.freeVideosUsed;
+    patch.freeTrialWindowStart = client.freeTrialWindowStart;
+    patch.freeTrialUpdatedAt = nowIso;
+  }
+  if (bonusConsumed > 0) {
+    client.bonusVideos = bonusLeft - bonusConsumed;
+    client.adRewardUpdatedAt = nowIso;
+    patch.bonusVideos = client.bonusVideos;
+    patch.adRewardUpdatedAt = nowIso;
+  }
+
+  if (freeConsumed > 0 || bonusConsumed > 0) {
+    writeJsonFile(CLIENTS_FILE, clients);
+    return syncClientToFirestore(patch).then(() => ({ freeConsumed, bonusConsumed }));
+  }
+
+  return Promise.resolve({ freeConsumed: 0, bonusConsumed: 0 });
 }
 
 /**

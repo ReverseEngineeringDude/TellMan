@@ -17,6 +17,7 @@ import { getVideoConfig } from './videoManager.js';
 import { getChannelVideoCount } from './channelManager.js';
 import { isFirestoreEnabled, getFirestoreStatus } from './firebase.js';
 import { loadChannelsFromFirestore, getChannels } from './channelRegistry.js';
+import { loadCollectionsFromFirestore } from './collectionManager.js';
 import { startExpiryReminderScheduler } from './expiryScheduler.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -61,6 +62,7 @@ async function main() {
   await loadPaymentsFromFirestore();
   await loadSettingsFromFirestore();
   await loadChannelsFromFirestore();
+  await loadCollectionsFromFirestore();
   const stopSettingsWatcher = watchSettingsInFirestore((updated) => {
     console.log(`🔄 [Firestore] Live settings updated (no restart needed): price=${updated.stars1DayPrice} XTR, freeLimit=${updated.freeVideosLimit}, autoSend=${updated.autoSendOnStart}, protectFree=${updated.protectFreeVideos}, rateLimit=${updated.rateLimitSeconds}s`);
   });

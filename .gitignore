@@ -23,6 +23,7 @@ backend/node_modules/
 backend/data/index_checkpoint.json
 backend/data/clients.json
 backend/data/stats.json
+backend/data/collections.json
 
 # Editor / OS
 .vscode/

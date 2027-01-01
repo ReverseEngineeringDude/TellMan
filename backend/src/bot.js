@@ -27,8 +27,26 @@ import {
   getFreeVideosLimit,
   getRevenueAnalytics,
   getAdRewardStatus,
-  consumeBonusVideo
+  consumeBonusVideo,
+  getUserVideoAllowanceAsync,
+  consumeUserVideoAllowance
 } from './storage.js';
+import {
+  loadCollectionsFromFirestore,
+  createCollection,
+  addVideoToCollection,
+  getCollectionByCode,
+  listCollections,
+  getCollectionCount,
+  setCollectionActive,
+  setCollectionAccessMode,
+  deleteCollection,
+  validateCollectionAccess,
+  sendCollectionToUser,
+  generateSecretCode,
+  normalizeCollectionCode,
+  isValidCollectionCode
+} from './collectionManager.js';
 import { getFirestoreStatus } from './firebase.js';
 import { sendVideoToClient, broadcastVideo, getVideoConfig, setVideoConfig } from './videoManager.js';
 import { broadcastMessageToAll, filterRecipientsBySegment, resolveBroadcastTargets } from './broadcastManager.js';
@@ -333,6 +351,16 @@ export function createBot(token) {
     if (user && !user.is_bot && !ctx.state.clientRegistered) {
       registerClient(user);
     }
+
+    // Deep-link support: https://t.me/<bot>?start=col_<SECRET_CODE>
+    const startPayload = String(ctx.startPayload || '').trim();
+    if (startPayload.toLowerCase().startsWith('col_')) {
+      const deepCode = startPayload.slice(4).trim();
+      if (deepCode) {
+        return handleCollectionRedeem(ctx, deepCode);
+      }
+    }
+
     const videoCount = getChannelVideoCount();
     const subStatus = await getSubscriptionStatusAsync(ctx.chat.id);
     const starsPrice = getStarsPrice();
@@ -401,6 +429,158 @@ Tap <b>Watch Video</b> below to claim your free preview, or unlock <b>Premium</b
     if (getAutoSendOnStart()) {
       await handleRandomVideo(ctx);
     }
+  });
+
+  // ==========================================
+  // SECRET CODE COLLECTIONS (/collection <CODE>)
+  // ==========================================
+
+  const handleCollectionRedeem = async (ctx, rawCode) => {
+    // 1. Private chat only (keeps secret codes private and prevents group spam)
+    if (ctx.chat.type !== 'private') {
+      return ctx.reply('Please open the bot in a private chat and send <code>/collection CODE</code> there.', { parse_mode: 'HTML' });
+    }
+
+    const code = normalizeCollectionCode(rawCode);
+    if (!code) {
+      return ctx.reply('Usage: <code>/collection &lt;SECRET_CODE&gt;</code>\nExample: <code>/collection SUMMER2027</code>', { parse_mode: 'HTML' });
+    }
+
+    // 2. Anti-brute-force rate limit (admins bypass)
+    if (!isAdmin(ctx)) {
+      const rl = rateLimiter.check(ctx.from?.id || ctx.chat?.id, 'collection', 5000);
+      if (!rl.allowed) {
+        return ctx.reply(`Please wait <b>${rl.retryAfterSeconds}s</b> before trying another code.`, { parse_mode: 'HTML' });
+      }
+    }
+
+    // 3. Validate code exists, is active, non-empty, not expired, and under maxClaims
+    const validation = validateCollectionAccess(code);
+    if (!validation.ok) {
+      return ctx.reply(`<b>${escapeHtml(validation.error)}</b>`, { parse_mode: 'HTML' });
+    }
+    const collection = validation.collection;
+    const totalVideos = (collection.videos || []).filter(v => Boolean(v.fileId)).length;
+
+    // 4. Evaluate user allowance (VIP = full collection, Free = capped to daily free limit + bonus)
+    const allowance = await getUserVideoAllowanceAsync(ctx.chat.id);
+    if (allowance.reason === 'banned') {
+      return ctx.reply('Your account has been restricted by the administrator.');
+    }
+
+    const starsPrice = getStarsPrice();
+    const adStatus = allowance.adStatus || getAdRewardStatus(ctx.chat.id);
+    const canShowWebApp = adStatus.enabled && adStatus.miniAppUrl.startsWith('https://');
+
+    if (collection.accessMode === 'vip' && !allowance.isSubscribed) {
+      return ctx.reply(
+        `<b>Premium Collection Locked</b>\n\n` +
+        `• <b>Collection:</b> ${escapeHtml(collection.title)}\n` +
+        `• <b>Videos Inside:</b> ${totalVideos}\n\n` +
+        `This collection is exclusive to <b>Premium Pass</b> members. Upgrade now for instant full access plus saving &amp; forwarding.`,
+        {
+          parse_mode: 'HTML',
+          ...Markup.inlineKeyboard([
+            [Markup.button.callback(`Buy Premium (${starsPrice} Stars)`, 'action_buy_stars_1day')]
+          ])
+        }
+      );
+    }
+
+    // Free user with 0 allowance left — send NO videos and show exact locked count + upgrade/ad options
+    if (!allowance.isSubscribed && allowance.totalAvailable <= 0) {
+      const waitText = allowance.remainingWaitMs > 0 ? formatWaitTime(allowance.remainingWaitMs) : '12:00 AM';
+      const buttons = [
+        [Markup.button.callback(`Unlock All ${totalVideos} Videos (${starsPrice} Stars)`, 'action_buy_stars_1day')]
+      ];
+      if (canShowWebApp && adStatus.remainingToday > 0) {
+        buttons.push([Markup.button.webApp(`Watch Ad (+${adStatus.bonusVideosPerAd} Videos)`, `${adStatus.miniAppUrl}/reward`)]);
+      }
+      return ctx.reply(
+        `<b>Daily Free Limit Reached</b>\n\n` +
+        `• <b>Collection:</b> ${escapeHtml(collection.title)}\n` +
+        `• <b>Videos Left Locked:</b> <b>${totalVideos}</b> of ${totalVideos}\n\n` +
+        `You have <b>0</b> free videos remaining today (resets at <b>12:00 AM</b> — in <b>${waitText}</b>).\n\n` +
+        `Upgrade to <b>Premium</b> to unlock all <b>${totalVideos}</b> videos immediately${adStatus.enabled && adStatus.remainingToday > 0 ? ', or watch a short ad for bonus videos' : ''}.`,
+        { parse_mode: 'HTML', ...Markup.inlineKeyboard(buttons) }
+      );
+    }
+
+    const maxVideos = allowance.isSubscribed ? Infinity : allowance.totalAvailable;
+    const cappedCount = Math.min(totalVideos, allowance.isSubscribed ? totalVideos : allowance.totalAvailable);
+    const isPartial = !allowance.isSubscribed && cappedCount < totalVideos;
+
+    await ctx.reply(
+      isPartial
+        ? `<b>${escapeHtml(collection.title)}</b>\n\nSending <b>${cappedCount}</b> of <b>${totalVideos}</b> videos (your remaining free limit). <b>${totalVideos - cappedCount}</b> video${(totalVideos - cappedCount) === 1 ? '' : 's'} will stay locked.`
+        : `<b>${escapeHtml(collection.title)}</b>\n\nSending all <b>${totalVideos}</b> video${totalVideos === 1 ? '' : 's'}...`,
+      { parse_mode: 'HTML' }
+    );
+
+    const result = await sendCollectionToUser(bot, ctx.chat.id, collection, { maxVideos });
+
+    if (!allowance.isSubscribed && result.sent > 0) {
+      await consumeUserVideoAllowance(ctx.chat.id, result.sent);
+    }
+
+    // Always notify the user how many videos are left (both in the collection and in their daily free limit)
+    if (allowance.isSubscribed) {
+      return ctx.reply(
+        `<b>Collection Delivered</b>\n\n` +
+        `• <b>Collection:</b> ${escapeHtml(collection.title)}\n` +
+        `• <b>Videos Sent:</b> ${result.sent} of ${result.totalInCollection}\n` +
+        `• <b>Videos Left:</b> ${result.lockedRemaining}\n` +
+        (result.failed > 0 ? `• <b>Unavailable:</b> ${result.failed}\n` : '') +
+        `• <b>Saving:</b> Unlocked (Premium Access)`,
+        { parse_mode: 'HTML' }
+      );
+    }
+
+    const after = await getUserVideoAllowanceAsync(ctx.chat.id);
+    const waitText = after.remainingWaitMs > 0 ? formatWaitTime(after.remainingWaitMs) : '12:00 AM';
+    const followUpButtons = [];
+
+    if (result.lockedRemaining > 0) {
+      followUpButtons.push([
+        Markup.button.callback(`Unlock Remaining ${result.lockedRemaining} Video${result.lockedRemaining === 1 ? '' : 's'} (${starsPrice} Stars)`, 'action_buy_stars_1day')
+      ]);
+      if (canShowWebApp && after.adStatus?.remainingToday > 0) {
+        followUpButtons.push([
+          Markup.button.webApp(`Watch Ad (+${after.adStatus.bonusVideosPerAd} Videos)`, `${after.adStatus.miniAppUrl}/reward`)
+        ]);
+      }
+    } else if (after.totalAvailable <= 0) {
+      followUpButtons.push([Markup.button.callback(`Upgrade to Premium (${starsPrice} Stars)`, 'action_buy_stars_1day')]);
+      if (canShowWebApp && after.adStatus?.remainingToday > 0) {
+        followUpButtons.push([
+          Markup.button.webApp(`Watch Ad (+${after.adStatus.bonusVideosPerAd} Videos)`, `${after.adStatus.miniAppUrl}/reward`)
+        ]);
+      }
+    }
+
+    const statusLine = result.lockedRemaining > 0
+      ? `Upgrade to <b>Premium (${starsPrice} Stars / 24h)</b> to unlock the remaining <b>${result.lockedRemaining}</b> video${result.lockedRemaining === 1 ? '' : 's'} right now and enable saving/forwarding, or wait until <b>12:00 AM</b> (in <b>${waitText}</b>) for your free limit to reset.`
+      : `All videos in this collection have been sent. You have <b>${after.remainingFree}</b> free video${after.remainingFree === 1 ? '' : 's'} left today (resets at <b>12:00 AM</b>).`;
+
+    return ctx.reply(
+      `<b>${result.lockedRemaining > 0 ? 'Free Limit Reached — Partial Collection Sent' : 'Collection Delivered'}</b>\n\n` +
+      `• <b>Collection:</b> ${escapeHtml(collection.title)}\n` +
+      `• <b>Videos Sent:</b> ${result.sent} of ${result.totalInCollection}\n` +
+      `• <b>Videos Left in Collection:</b> <b>${result.lockedRemaining}</b>\n` +
+      (result.failed > 0 ? `• <b>Unavailable:</b> ${result.failed}\n` : '') +
+      `• <b>Free Videos Left Today:</b> ${after.remainingFree} (resets 12:00 AM)\n` +
+      `• <b>Bonus Videos Left:</b> ${after.remainingBonus}\n\n` +
+      `${statusLine}`,
+      {
+        parse_mode: 'HTML',
+        ...(followUpButtons.length > 0 ? Markup.inlineKeyboard(followUpButtons) : {})
+      }
+    );
+  };
+
+  bot.command(['collection', 'col'], async (ctx) => {
+    const rawCode = ctx.message.text.replace(/^\/(collection|col)(@\w+)?\s*/i, '').trim();
+    return handleCollectionRedeem(ctx, rawCode);
   });
 
   // /random & /video commands with rate limiting, subscription paywall & group authorization
@@ -836,6 +1016,7 @@ ${escapeHtml(userMessageText || '(Media attached)')}
       const adsLabel = settings.adsEnabled
         ? `📺 Ads: ON (${String(settings.adProvider || 'test').toUpperCase()})`
         : '📺 Ads: OFF';
+      const collectionsCount = getCollectionCount();
 
       const adminStatsMsg = `
 👑 <b>Admin Control & Channel Stats</b>
@@ -847,6 +1028,7 @@ ${escapeHtml(userMessageText || '(Media attached)')}
 📺 <b>Ad Rewards Granted:</b> ${globalStats.totalAdRewards || 0} (${settings.adsEnabled ? String(settings.adProvider || 'test').toUpperCase() : 'OFF'})
 📡 <b>Connected Channels:</b> ${activeChannels.length} active / ${allChannels.length} total
 📼 <b>Channel Videos in Catalog:</b> ${videoCount}
+🗂️ <b>Secret Collections:</b> ${collectionsCount}
 🎥 <b>Total Videos Delivered:</b> ${globalStats.totalVideosSent}
 📢 <b>Broadcasts Completed:</b> ${globalStats.broadcastsCount}
 🛡️ <b>Free Content Lock:</b> ${settings.protectFreeVideos ? '🔒 Locked for Free / 🔓 VIP Can Save' : '🔓 Disabled'}
@@ -861,6 +1043,10 @@ ${escapeHtml(userMessageText || '(Media attached)')}
         [
           Markup.button.callback('📋 Clients & Profiles', 'admin_list_clients'),
           Markup.button.callback('📡 Channels & Groups', 'admin_list_channels')
+        ],
+        [
+          Markup.button.callback('🗂️ Secret Collections', 'admin_list_collections'),
+          Markup.button.callback('➕ New Collection', 'admin_new_collection')
         ],
         [
           Markup.button.callback('💰 Revenue Analytics', 'admin_revenue'),
@@ -986,6 +1172,7 @@ ${escapeHtml(userMessageText || '(Media attached)')}
 
 /start - Open main menu
 /random - Watch a video
+/collection &lt;code&gt; - Unlock a video collection with a secret code
 /reward - Watch a short ad for bonus videos
 /plan - View Premium Pass benefits &amp; pricing
 /profile - View your profile and subscription status
@@ -1009,6 +1196,11 @@ ${escapeHtml(userMessageText || '(Media attached)')}
    • /protect_free [on|off] - Toggle saving lock on free videos (VIP always saves)
    • /reminders [on|off] - Toggle auto expiry reminders
    • /ads [on|off] - Toggle rewarded ads Mini App
+   • /new_collection [CODE] [Title] - Create a secret video collection
+   • /collections - List &amp; manage secret collections
+   • /add_to_collection &lt;CODE&gt; - Append videos to a collection
+   • /toggle_collection &lt;CODE&gt; | /del_collection &lt;CODE&gt;
+   • /set_collection_access &lt;CODE&gt; &lt;all|vip&gt;
    • /broadcast_random - Send a random video to all clients
    • /sync_channel &lt;min_id&gt; &lt;max_id&gt; - Scan channel message IDs
    • /clear_channel - Clear catalog`;
@@ -1146,6 +1338,51 @@ ${escapeHtml(userMessageText || '(Media attached)')}
         return next();
       }
       return processUserRequest(ctx, text);
+    }
+
+    // 1d. Admin adding videos interactively to a secret collection
+    if (isAdmin(ctx) && adminSession?.state === 'WAITING_COLLECTION_VIDEOS') {
+      if (msg.text === '/cancel') {
+        userSessions.delete(ctx.from.id);
+        return ctx.reply('Collection video upload cancelled.', mainKeyboard);
+      }
+      if (msg.text === '/done') {
+        return finishCollectionSession(ctx, adminSession);
+      }
+      if (msg.text && (msg.text.startsWith('/') || MAIN_MENU_BUTTON_LABELS.has(msg.text))) {
+        userSessions.delete(ctx.from.id);
+        return next();
+      }
+      const colMedia = extractVideoMedia(msg);
+      if (!colMedia) {
+        return ctx.reply('Please send or forward a video file (or tap Done & Save / /cancel).');
+      }
+      const res = addVideoToCollection(adminSession.code, {
+        fileId: colMedia.media.file_id,
+        fileUniqueId: colMedia.media.file_unique_id,
+        caption: msg.caption || '',
+        duration: colMedia.media.duration || 0,
+        width: colMedia.media.width || null,
+        height: colMedia.media.height || null
+      });
+      if (!res.ok) {
+        return ctx.reply(`Could not add video: ${escapeHtml(res.error)}`, { parse_mode: 'HTML' });
+      }
+      const statusText = res.added
+        ? `Added video <b>#${res.total}</b> to <code>${escapeHtml(adminSession.code)}</code>.`
+        : `Duplicate video skipped (Total: <b>${res.total}</b>).`;
+      return ctx.reply(
+        `${statusText}\nSend more videos or tap <b>Done &amp; Save</b> when finished.`,
+        {
+          parse_mode: 'HTML',
+          ...Markup.inlineKeyboard([
+            [
+              Markup.button.callback(`Done & Save (${res.total})`, `admin_col_done_${adminSession.code}`),
+              Markup.button.callback('Cancel', 'admin_col_cancel')
+            ]
+          ])
+        }
+      );
     }
 
     // Check if message is a forwarded video from a channel
@@ -1728,6 +1965,234 @@ Tap below to open the rewards player:
         : '<b>Rewarded Ads: OFF</b>',
       { parse_mode: 'HTML' }
     );
+  });
+
+  // ==========================================
+  // ADMIN SECRET COLLECTIONS MANAGEMENT
+  // ==========================================
+
+  const finishCollectionSession = async (ctx, session) => {
+    const code = session?.code;
+    userSessions.delete(ctx.from.id);
+    if (!code) return ctx.reply('No active collection session.');
+
+    const col = getCollectionByCode(code);
+    if (!col) return ctx.reply('Collection not found.');
+
+    const botUsername = bot?.botInfo?.username || 'chugan_video_bot';
+    const deepLink = `https://t.me/${botUsername}?start=col_${col.code}`;
+
+    return ctx.reply(
+      `<b>Collection Saved</b>\n\n` +
+      `• <b>Title:</b> ${escapeHtml(col.title)}\n` +
+      `• <b>Secret Code:</b> <code>${col.code}</code>\n` +
+      `• <b>Videos:</b> ${(col.videos || []).length}\n` +
+      `• <b>Access:</b> ${col.accessMode === 'vip' ? 'VIP Only' : 'All Users (Free limited to daily quota)'}\n\n` +
+      `<b>Command:</b> <code>/collection ${col.code}</code>\n` +
+      `<b>Share Link:</b> ${deepLink}`,
+      { parse_mode: 'HTML', disable_web_page_preview: true }
+    );
+  };
+
+  const startNewCollectionFlow = async (ctx, rawCode = '', rawTitle = '') => {
+    const code = rawCode ? normalizeCollectionCode(rawCode) : generateSecretCode(8);
+    if (!isValidCollectionCode(code)) {
+      return ctx.reply('Secret code must be 3–32 characters using only letters, numbers, "-" or "_".');
+    }
+    const created = createCollection({
+      code,
+      title: rawTitle || `Collection ${code}`,
+      createdBy: ctx.from.id
+    });
+    if (!created.ok) {
+      return ctx.reply(escapeHtml(created.error), { parse_mode: 'HTML' });
+    }
+    userSessions.set(ctx.from.id, { state: 'WAITING_COLLECTION_VIDEOS', code });
+    return ctx.reply(
+      `<b>New Collection Created</b>\n\n` +
+      `• <b>Title:</b> ${escapeHtml(created.collection.title)}\n` +
+      `• <b>Secret Code:</b> <code>${code}</code>\n\n` +
+      `Now <b>send or forward videos</b> to this chat to add them to this collection.\n` +
+      `When finished, tap <b>Done &amp; Save</b> (or send /done).`,
+      {
+        parse_mode: 'HTML',
+        ...Markup.inlineKeyboard([
+          [
+            Markup.button.callback('Done & Save', `admin_col_done_${code}`),
+            Markup.button.callback('Cancel', 'admin_col_cancel')
+          ]
+        ])
+      }
+    );
+  };
+
+  const showCollectionsList = async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply('Admin only.');
+    const cols = listCollections();
+    if (cols.length === 0) {
+      return ctx.reply(
+        `<b>No secret collections yet.</b>\n\nUse <code>/new_collection CODE Title</code> to create one.`,
+        {
+          parse_mode: 'HTML',
+          ...Markup.inlineKeyboard([[Markup.button.callback('Create New Collection', 'admin_new_collection')]])
+        }
+      );
+    }
+
+    const botUsername = bot?.botInfo?.username || 'chugan_video_bot';
+    let text = `<b>Secret Collections (${cols.length})</b>\n\n`;
+    const rows = [];
+
+    cols.slice(0, 12).forEach((c, idx) => {
+      const status = c.isActive ? 'ACTIVE' : 'PAUSED';
+      const access = c.accessMode === 'vip' ? 'VIP Only' : 'All (Free Capped)';
+      text += `${idx + 1}. <b>${escapeHtml(c.title)}</b> [<code>${status}</code>]\n`;
+      text += `   • Code: <code>${c.code}</code> | Videos: ${(c.videos || []).length} | Claims: ${c.claimsCount || 0}\n`;
+      text += `   • Access: ${access} | Link: https://t.me/${botUsername}?start=col_${c.code}\n\n`;
+      rows.push([
+        Markup.button.callback(`+${c.code.slice(0, 8)} Videos`, `admin_col_add_${c.code}`),
+        Markup.button.callback(c.isActive ? 'Pause' : 'Enable', `admin_col_toggle_${c.code}`),
+        Markup.button.callback('Preview', `admin_col_preview_${c.code}`),
+        Markup.button.callback('Delete', `admin_col_del_${c.code}`)
+      ]);
+    });
+
+    rows.push([Markup.button.callback('Create New Collection', 'admin_new_collection')]);
+    return ctx.reply(text, {
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      ...Markup.inlineKeyboard(rows)
+    });
+  };
+
+  bot.command(['new_collection', 'newcol'], async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply('Admin only.');
+    const rest = ctx.message.text.replace(/^\/(new_collection|newcol)(@\w+)?\s*/i, '').trim();
+    const parts = rest.split(/\s+/).filter(Boolean);
+    const code = parts[0] || '';
+    const title = parts.slice(1).join(' ');
+    return startNewCollectionFlow(ctx, code, title);
+  });
+
+  bot.command(['collections', 'list_collections'], showCollectionsList);
+
+  bot.command(['add_to_collection', 'addcol'], async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply('Admin only.');
+    const code = normalizeCollectionCode(ctx.message.text.replace(/^\/(add_to_collection|addcol)(@\w+)?\s*/i, '').trim());
+    const col = getCollectionByCode(code);
+    if (!col) return ctx.reply('Collection not found. Check /collections.');
+
+    userSessions.set(ctx.from.id, { state: 'WAITING_COLLECTION_VIDEOS', code });
+    return ctx.reply(
+      `Send or forward videos to append to <b>${escapeHtml(col.title)}</b> (<code>${code}</code>).\nCurrent videos: <b>${(col.videos || []).length}</b>.`,
+      {
+        parse_mode: 'HTML',
+        ...Markup.inlineKeyboard([
+          [
+            Markup.button.callback(`Done & Save (${(col.videos || []).length})`, `admin_col_done_${code}`),
+            Markup.button.callback('Cancel', 'admin_col_cancel')
+          ]
+        ])
+      }
+    );
+  });
+
+  bot.command('toggle_collection', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply('Admin only.');
+    const code = normalizeCollectionCode(ctx.message.text.replace(/^\/toggle_collection(@\w+)?\s*/i, '').trim());
+    const col = getCollectionByCode(code);
+    if (!col) return ctx.reply('Collection not found.');
+    const updated = setCollectionActive(code, !col.isActive);
+    return ctx.reply(`Collection <code>${updated.code}</code> is now <b>${updated.isActive ? 'ACTIVE' : 'PAUSED'}</b>.`, { parse_mode: 'HTML' });
+  });
+
+  bot.command('set_collection_access', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply('Admin only.');
+    const parts = ctx.message.text.split(/\s+/).filter(Boolean);
+    const code = normalizeCollectionCode(parts[1] || '');
+    const mode = String(parts[2] || '').toLowerCase();
+    const updated = setCollectionAccessMode(code, mode);
+    if (!updated) {
+      return ctx.reply('Usage: <code>/set_collection_access &lt;CODE&gt; &lt;all|vip&gt;</code>', { parse_mode: 'HTML' });
+    }
+    return ctx.reply(`Collection <code>${updated.code}</code> access mode set to <b>${updated.accessMode.toUpperCase()}</b>.`, { parse_mode: 'HTML' });
+  });
+
+  bot.command(['del_collection', 'delete_collection'], async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply('Admin only.');
+    const code = normalizeCollectionCode(ctx.message.text.replace(/^\/(del_collection|delete_collection)(@\w+)?\s*/i, '').trim());
+    const ok = deleteCollection(code);
+    return ctx.reply(ok ? `Deleted collection <code>${code}</code>.` : 'Collection not found.', { parse_mode: 'HTML' });
+  });
+
+  bot.action('admin_list_collections', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    await ctx.answerCbQuery();
+    return showCollectionsList(ctx);
+  });
+
+  bot.action('admin_new_collection', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    await ctx.answerCbQuery();
+    return startNewCollectionFlow(ctx);
+  });
+
+  bot.action(/^admin_col_done_([A-Z0-9_-]+)$/, async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    await ctx.answerCbQuery('Saved');
+    return finishCollectionSession(ctx, { code: ctx.match[1] });
+  });
+
+  bot.action('admin_col_cancel', async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    userSessions.delete(ctx.from.id);
+    await ctx.answerCbQuery('Cancelled');
+    return ctx.reply('Collection session closed.');
+  });
+
+  bot.action(/^admin_col_add_([A-Z0-9_-]+)$/, async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    const code = ctx.match[1];
+    const col = getCollectionByCode(code);
+    if (!col) return ctx.answerCbQuery('Not found');
+    userSessions.set(ctx.from.id, { state: 'WAITING_COLLECTION_VIDEOS', code });
+    await ctx.answerCbQuery();
+    return ctx.reply(
+      `Send or forward videos to append to <b>${escapeHtml(col.title)}</b> (<code>${code}</code>). Current: <b>${(col.videos || []).length}</b>.`,
+      {
+        parse_mode: 'HTML',
+        ...Markup.inlineKeyboard([
+          [
+            Markup.button.callback(`Done & Save (${(col.videos || []).length})`, `admin_col_done_${code}`),
+            Markup.button.callback('Cancel', 'admin_col_cancel')
+          ]
+        ])
+      }
+    );
+  });
+
+  bot.action(/^admin_col_toggle_([A-Z0-9_-]+)$/, async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    const code = ctx.match[1];
+    const col = getCollectionByCode(code);
+    if (!col) return ctx.answerCbQuery('Not found');
+    const updated = setCollectionActive(code, !col.isActive);
+    await ctx.answerCbQuery(updated.isActive ? 'Enabled' : 'Paused');
+    return ctx.reply(`Collection <code>${updated.code}</code> is now <b>${updated.isActive ? 'ACTIVE' : 'PAUSED'}</b>.`, { parse_mode: 'HTML' });
+  });
+
+  bot.action(/^admin_col_preview_([A-Z0-9_-]+)$/, async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    await ctx.answerCbQuery('Sending preview...');
+    return handleCollectionRedeem(ctx, ctx.match[1]);
+  });
+
+  bot.action(/^admin_col_del_([A-Z0-9_-]+)$/, async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.answerCbQuery('Unauthorized');
+    const code = ctx.match[1];
+    const ok = deleteCollection(code);
+    await ctx.answerCbQuery(ok ? 'Deleted' : 'Not found');
+    return ctx.reply(ok ? `Deleted collection <code>${code}</code>.` : 'Collection not found.', { parse_mode: 'HTML' });
   });
 
   // /sync_channel <min_id> <max_id>: Scan a range of message IDs in the channel
