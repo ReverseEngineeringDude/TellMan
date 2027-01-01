@@ -233,7 +233,8 @@ export function addVideoToCollection(rawCode, videoItem) {
   const videos = Array.isArray(col.videos) ? col.videos : [];
   const isDup = videos.some(v =>
     (videoItem.fileUniqueId && v.fileUniqueId && v.fileUniqueId === videoItem.fileUniqueId) ||
-    (v.fileId === videoItem.fileId)
+    (v.fileId === videoItem.fileId) ||
+    (videoItem.sourceUrl && v.sourceUrl && v.sourceUrl === videoItem.sourceUrl)
   );
   if (isDup) {
     return { ok: true, added: false, reason: 'duplicate', total: videos.length, collection: col };
@@ -244,6 +245,9 @@ export function addVideoToCollection(rawCode, videoItem) {
     id: videoItem.id || `cv_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     fileId: videoItem.fileId,
     fileUniqueId: videoItem.fileUniqueId || null,
+    channelId: videoItem.channelId || null,
+    messageId: videoItem.messageId || null,
+    sourceUrl: videoItem.sourceUrl || null,
     caption: videoItem.caption || '',
     duration: videoItem.duration || 0,
     width: videoItem.width || null,

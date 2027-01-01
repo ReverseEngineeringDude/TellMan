@@ -47,6 +47,10 @@ import {
   normalizeCollectionCode,
   isValidCollectionCode
 } from './collectionManager.js';
+import {
+  extractLinksFromText,
+  uploadLinksBatchToCollection
+} from './collectionUploader.js';
 import { getFirestoreStatus } from './firebase.js';
 import { sendVideoToClient, broadcastVideo, getVideoConfig, setVideoConfig } from './videoManager.js';
 import { broadcastMessageToAll, filterRecipientsBySegment, resolveBroadcastTargets } from './broadcastManager.js';
@@ -1196,9 +1200,10 @@ ${escapeHtml(userMessageText || '(Media attached)')}
    • /protect_free [on|off] - Toggle saving lock on free videos (VIP always saves)
    • /reminders [on|off] - Toggle auto expiry reminders
    • /ads [on|off] - Toggle rewarded ads Mini App
-   • /new_collection [CODE] [Title] - Create a secret video collection
+   • /new_collection [CODE] [Title] - Create a secret video collection (videos or CDN links)
    • /collections - List &amp; manage secret collections
-   • /add_to_collection &lt;CODE&gt; - Append videos to a collection
+   • /add_to_collection &lt;CODE&gt; - Append videos or CDN links (one per line)
+   • /add_links &lt;CODE&gt; (newline links) - Bulk upload direct CDN links to DB channel &amp; collection
    • /toggle_collection &lt;CODE&gt; | /del_collection &lt;CODE&gt;
    • /set_collection_access &lt;CODE&gt; &lt;all|vip&gt;
    • /broadcast_random - Send a random video to all clients
@@ -1340,7 +1345,7 @@ ${escapeHtml(userMessageText || '(Media attached)')}
       return processUserRequest(ctx, text);
     }
 
-    // 1d. Admin adding videos interactively to a secret collection
+    // 1d. Admin adding videos OR multi-line direct CDN links interactively to a secret collection
     if (isAdmin(ctx) && adminSession?.state === 'WAITING_COLLECTION_VIDEOS') {
       if (msg.text === '/cancel') {
         userSessions.delete(ctx.from.id);
@@ -1353,13 +1358,54 @@ ${escapeHtml(userMessageText || '(Media attached)')}
         userSessions.delete(ctx.from.id);
         return next();
       }
+
+      // A) Direct CDN links / Telegram post links (one per line)
       const colMedia = extractVideoMedia(msg);
       if (!colMedia) {
-        return ctx.reply('Please send or forward a video file (or tap Done & Save / /cancel).');
+        const textToScan = msg.text || msg.caption || '';
+        const links = extractLinksFromText(textToScan);
+        if (links.length > 0) {
+          return handleCollectionLinksUpload(ctx, adminSession.code, links, true);
+        }
+        return ctx.reply(
+          'Please send or forward a video file, or paste direct CDN video links (one per line).\nTap <b>Done &amp; Save</b> or send /cancel when finished.',
+          { parse_mode: 'HTML' }
+        );
       }
+
+      // B) Direct video file / forwarded video -> also upload (copy) into the DB channel!
+      const dbChannelId = getConfiguredChannelId();
+      const forwardChatId = msg.forward_from_chat?.id || msg.forward_origin?.chat?.id || null;
+      const forwardMsgId = msg.forward_from_message_id || msg.forward_origin?.message_id || null;
+      let storedChannelId = forwardChatId ? String(forwardChatId) : null;
+      let storedMsgId = forwardMsgId || null;
+
+      if (dbChannelId && String(forwardChatId || '') !== String(dbChannelId)) {
+        try {
+          const copied = await bot.telegram.copyMessage(dbChannelId, ctx.chat.id, msg.message_id);
+          storedChannelId = String(dbChannelId);
+          storedMsgId = copied?.message_id || null;
+          addChannelVideo({
+            fileId: colMedia.media.file_id,
+            fileUniqueId: colMedia.media.file_unique_id,
+            channelId: String(dbChannelId),
+            messageId: storedMsgId,
+            caption: msg.caption || '',
+            duration: colMedia.media.duration || 0,
+            width: colMedia.media.width || null,
+            height: colMedia.media.height || null,
+            sourceType: 'collection_admin_upload'
+          });
+        } catch (err) {
+          console.warn(`[CollectionDBUpload] Failed copying video to DB channel ${dbChannelId}:`, err.message);
+        }
+      }
+
       const res = addVideoToCollection(adminSession.code, {
         fileId: colMedia.media.file_id,
         fileUniqueId: colMedia.media.file_unique_id,
+        channelId: storedChannelId,
+        messageId: storedMsgId,
         caption: msg.caption || '',
         duration: colMedia.media.duration || 0,
         width: colMedia.media.width || null,
@@ -1368,11 +1414,14 @@ ${escapeHtml(userMessageText || '(Media attached)')}
       if (!res.ok) {
         return ctx.reply(`Could not add video: ${escapeHtml(res.error)}`, { parse_mode: 'HTML' });
       }
+      const dbNote = storedChannelId && dbChannelId && String(storedChannelId) === String(dbChannelId)
+        ? ' (also saved to DB channel)'
+        : '';
       const statusText = res.added
-        ? `Added video <b>#${res.total}</b> to <code>${escapeHtml(adminSession.code)}</code>.`
+        ? `Added video <b>#${res.total}</b> to <code>${escapeHtml(adminSession.code)}</code>${dbNote}.`
         : `Duplicate video skipped (Total: <b>${res.total}</b>).`;
       return ctx.reply(
-        `${statusText}\nSend more videos or tap <b>Done &amp; Save</b> when finished.`,
+        `${statusText}\nSend more videos, paste CDN links (one per line), or tap <b>Done &amp; Save</b>.`,
         {
           parse_mode: 'HTML',
           ...Markup.inlineKeyboard([
@@ -1971,6 +2020,70 @@ Tap below to open the rewards player:
   // ADMIN SECRET COLLECTIONS MANAGEMENT
   // ==========================================
 
+  const handleCollectionLinksUpload = async (ctx, rawCode, links, keepSessionButtons = false) => {
+    const col = getCollectionByCode(rawCode);
+    if (!col) {
+      return ctx.reply('Collection not found. Check /collections.');
+    }
+    const dbChannelId = getConfiguredChannelId();
+    const targetDesc = dbChannelId ? `DB channel (<code>${escapeHtml(dbChannelId)}</code>)` : 'admin chat';
+    const progressMsg = await ctx.reply(
+      `Processing <b>${links.length}</b> link${links.length === 1 ? '' : 's'} for <b>${escapeHtml(col.title)}</b> (<code>${col.code}</code>)...\nUploading every video to ${targetDesc}.`,
+      { parse_mode: 'HTML' }
+    );
+
+    const summary = await uploadLinksBatchToCollection(bot, links, {
+      dbChannelId,
+      collectionCode: col.code,
+      collectionTitle: col.title,
+      fallbackChatId: ctx.chat.id,
+      onProgress: async (done, total, partial) => {
+        if (total <= 3 || done === total || done % 2 === 0) {
+          await bot.telegram.editMessageText(
+            ctx.chat.id,
+            progressMsg.message_id,
+            undefined,
+            `Uploading to DB channel... (${done}/${total})\nUploaded: ${partial.uploaded} | Duplicates: ${partial.duplicates} | Failed: ${partial.failed}`
+          ).catch(() => {});
+        }
+      }
+    });
+
+    const updatedCol = getCollectionByCode(col.code);
+    const totalNow = (updatedCol?.videos || []).length;
+    const failedLines = summary.details
+      .filter(d => !d.ok)
+      .slice(0, 8)
+      .map((d, i) => `${i + 1}. <code>${escapeHtml(d.url.slice(0, 60))}</code>\n   <i>${escapeHtml(d.error || 'Failed')}</i>`);
+
+    let report =
+      `<b>Link Upload Completed</b>\n\n` +
+      `• <b>Collection:</b> ${escapeHtml(col.title)} (<code>${col.code}</code>)\n` +
+      `• <b>Total Links:</b> ${summary.total}\n` +
+      `• <b>Uploaded &amp; Added:</b> ${summary.uploaded}\n` +
+      `• <b>Duplicates Skipped:</b> ${summary.duplicates}\n` +
+      `• <b>Failed:</b> ${summary.failed}\n` +
+      `• <b>Collection Total Now:</b> <b>${totalNow}</b> video${totalNow === 1 ? '' : 's'}`;
+
+    if (failedLines.length > 0) {
+      report += `\n\n<b>Failed Links:</b>\n${failedLines.join('\n')}`;
+      if (summary.failed > failedLines.length) {
+        report += `\n<i>...and ${summary.failed - failedLines.length} more failed.</i>`;
+      }
+    }
+
+    const extraOpts = keepSessionButtons
+      ? Markup.inlineKeyboard([
+          [
+            Markup.button.callback(`Done & Save (${totalNow})`, `admin_col_done_${col.code}`),
+            Markup.button.callback('Cancel', 'admin_col_cancel')
+          ]
+        ])
+      : {};
+
+    return ctx.reply(report, { parse_mode: 'HTML', ...extraOpts });
+  };
+
   const finishCollectionSession = async (ctx, session) => {
     const code = session?.code;
     userSessions.delete(ctx.from.id);
@@ -2012,7 +2125,8 @@ Tap below to open the rewards player:
       `<b>New Collection Created</b>\n\n` +
       `• <b>Title:</b> ${escapeHtml(created.collection.title)}\n` +
       `• <b>Secret Code:</b> <code>${code}</code>\n\n` +
-      `Now <b>send or forward videos</b> to this chat to add them to this collection.\n` +
+      `Now <b>send or forward videos</b> OR <b>paste direct CDN links (one per line)</b> to this chat.\n` +
+      `Every file and link will be uploaded to your DB channel and added to this collection.\n` +
       `When finished, tap <b>Done &amp; Save</b> (or send /done).`,
       {
         parse_mode: 'HTML',
@@ -2084,7 +2198,7 @@ Tap below to open the rewards player:
 
     userSessions.set(ctx.from.id, { state: 'WAITING_COLLECTION_VIDEOS', code });
     return ctx.reply(
-      `Send or forward videos to append to <b>${escapeHtml(col.title)}</b> (<code>${code}</code>).\nCurrent videos: <b>${(col.videos || []).length}</b>.`,
+      `Send or forward videos <b>OR paste direct CDN links (one per line)</b> to append to <b>${escapeHtml(col.title)}</b> (<code>${code}</code>).\nCurrent videos: <b>${(col.videos || []).length}</b>.`,
       {
         parse_mode: 'HTML',
         ...Markup.inlineKeyboard([
@@ -2095,6 +2209,24 @@ Tap below to open the rewards player:
         ])
       }
     );
+  });
+
+  bot.command(['add_links', 'addlinks'], async (ctx) => {
+    if (!isAdmin(ctx)) return ctx.reply('Admin only.');
+    const body = ctx.message.text.replace(/^\/(add_links|addlinks)(@\w+)?\s*/i, '').trim();
+    const firstTokenMatch = body.match(/^([A-Za-z0-9_-]{3,32})\s+([\s\S]+)$/);
+    if (!firstTokenMatch) {
+      return ctx.reply(
+        `Usage:\n<code>/add_links CODE\nhttps://cdn.example.com/video1.mp4\nhttps://cdn.example.com/video2.mp4</code>`,
+        { parse_mode: 'HTML' }
+      );
+    }
+    const code = normalizeCollectionCode(firstTokenMatch[1]);
+    const links = extractLinksFromText(firstTokenMatch[2]);
+    if (links.length === 0) {
+      return ctx.reply('No valid http:// or https:// links found.');
+    }
+    return handleCollectionLinksUpload(ctx, code, links, false);
   });
 
   bot.command('toggle_collection', async (ctx) => {
@@ -2158,7 +2290,7 @@ Tap below to open the rewards player:
     userSessions.set(ctx.from.id, { state: 'WAITING_COLLECTION_VIDEOS', code });
     await ctx.answerCbQuery();
     return ctx.reply(
-      `Send or forward videos to append to <b>${escapeHtml(col.title)}</b> (<code>${code}</code>). Current: <b>${(col.videos || []).length}</b>.`,
+      `Send or forward videos <b>OR paste direct CDN links (one per line)</b> to append to <b>${escapeHtml(col.title)}</b> (<code>${code}</code>). Current: <b>${(col.videos || []).length}</b>.`,
       {
         parse_mode: 'HTML',
         ...Markup.inlineKeyboard([

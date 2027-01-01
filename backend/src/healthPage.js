@@ -13,6 +13,7 @@ export function renderHealthPage(data) {
     revenue = {},
     settings = {},
     channelVideosCount = 0,
+    collectionsCount = 0,
     serverEnv = {}
   } = data;
 
@@ -390,6 +391,10 @@ export function renderHealthPage(data) {
           <div class="info-item">
             <span class="info-key">Auto Indexing</span>
             <span class="info-val">Active (Silent)</span>
+          </div>
+          <div class="info-item">
+            <span class="info-key">Secret Collections</span>
+            <span class="info-val">${collectionsCount}</span>
           </div>
           <div class="info-item">
             <span class="info-key">Selection</span>
